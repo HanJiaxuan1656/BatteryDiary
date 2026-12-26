@@ -1,10 +1,12 @@
 package com.bjut.batterydiary;
 
+import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.BatteryManager;
 import android.os.Build;
+import android.os.PowerManager;
 
 import static android.os.BatteryManager.*;
 
@@ -33,8 +35,16 @@ final class Battery {
                 temperature >= -500 && temperature <= 1200 ? temperature : Sample.NA,
                 mv > 0 && mv <= 20000 ? mv : Sample.NA,
                 Math.abs((long) current) <= 30_000_000 ? current : Sample.NA,
-                charge > 0 && charge <= 30_000_000 ? charge : Sample.NA, boundary);
+                charge > 0 && charge <= 30_000_000 ? charge : Sample.NA, boundary, screen(context));
         return new Battery(s, i);
+    }
+
+    private static int screen(Context context) {
+        PowerManager power = context.getSystemService(PowerManager.class);
+        KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
+        if (power == null || keyguard == null) return Sample.UNKNOWN;
+        if (!power.isInteractive()) return Sample.OFF;
+        return keyguard.isKeyguardLocked() || keyguard.isDeviceLocked() ? Sample.LOCKED : Sample.UNLOCKED;
     }
 
     private static int property(BatteryManager manager, int key) {

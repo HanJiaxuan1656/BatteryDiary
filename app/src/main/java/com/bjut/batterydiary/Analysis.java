@@ -16,6 +16,7 @@ final class Analysis {
 
     static boolean shouldRecord(Sample last, Sample next) {
         return last == null || last.source != next.source || last.level != next.level
+                || last.screen != next.screen
                 || next.time - last.time >= MINUTE || next.time < last.time;
     }
 

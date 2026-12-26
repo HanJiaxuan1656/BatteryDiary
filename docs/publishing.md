@@ -24,12 +24,12 @@ $store = Read-Host '输入发布密钥库绝对路径'
 
 ## 每次发布
 
-1. 确认 [app/build.gradle](../app/build.gradle) 的 `versionCode` 比已发布版本大，`versionName` 与标签对应。新建 `docs/releases/vX.Y.Z.md`，用简短的纯文本说明变化，最多 4000 个 UTF-16 单元。当前已准备 `0.2.0`（版本号 2）的说明。
+1. 确认 [app/build.gradle](../app/build.gradle) 的 `versionCode` 比已发布版本大，`versionName` 与标签对应。新建 `docs/releases/vX.Y.Z.md`，用简短的纯文本说明变化，最多 4000 个 UTF-16 单元。
 2. 提交到 `main`，等 [Android checks](https://github.com/HanJiaxuan1656/BatteryDiary/actions/workflows/checks.yml) 通过。在测试机验证更新后，再给同一提交打标签。例如，以下命令**会触发公开发布**：
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag -a v0.3.0 -m "BatteryDiary v0.3.0"
+git push origin v0.3.0
 ```
 
 3. 在 [Actions](https://github.com/HanJiaxuan1656/BatteryDiary/actions) 查看发布结果。工作流会测试、构建、签名，核对证书指纹、包名、标签和版本号，然后把 `BatteryDiary.apk`、`update.json` 和 `SHA256SUMS.txt` 作为附件一同发布。若密钥缺失或校验失败，工作流停止，不使用调试签名兜底。

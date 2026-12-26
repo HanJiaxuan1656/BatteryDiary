@@ -1,5 +1,6 @@
 package com.bjut.batterydiary;
 
+import android.app.AppOpsManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -25,6 +26,17 @@ public final class RecorderService extends Service {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Analysis.Alert latch = new Analysis.Alert();
     private NotificationManager notifications;
+    private AppOpsManager appOps;
+    private boolean clearing;
+    private final AppOpsManager.OnOpChangedListener permissionChanged = (op, pkg) -> {
+        if (!getPackageName().equals(pkg)) return;
+        handler.post(() -> {
+            if (active != this || clearing) return;
+            // Even a revoke/regrant between consecutive readings ends this batch.
+            Journal.get(this).usagePermissionChanged();
+            captureEnd();
+        });
+    };
     private Sample last;
     private String shown;
 
@@ -47,6 +59,11 @@ public final class RecorderService extends Service {
     private final BroadcastReceiver changes = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent intent) {
             check(Battery.from(c, intent, last == null));
+        }
+    };
+    private final BroadcastReceiver screenChanges = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent intent) {
+            check(Battery.read(RecorderService.this, last == null));
         }
     };
     private final Runnable tick = new Runnable() {
@@ -75,7 +92,17 @@ public final class RecorderService extends Service {
             return START_NOT_STICKY;
         }
         active = this;
+        try {
+            appOps = getSystemService(AppOpsManager.class);
+            if (appOps != null) appOps.startWatchingMode(AppOpsManager.OPSTR_GET_USAGE_STATS, getPackageName(), permissionChanged);
+        } catch (RuntimeException unsupported) {
+            appOps = null; // Permission is also checked on each unlocked sample.
+        }
         registerReceiver(changes, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        IntentFilter display = new IntentFilter(Intent.ACTION_SCREEN_ON);
+        display.addAction(Intent.ACTION_SCREEN_OFF);
+        display.addAction(Intent.ACTION_USER_PRESENT);
+        registerReceiver(screenChanges, display);
         tick.run();
         notifyView();
         return START_NOT_STICKY;
@@ -96,7 +123,7 @@ public final class RecorderService extends Service {
     }
 
     private void check(Battery battery) {
-        if (battery == null) return;
+        if (battery == null || clearing) return;
         Sample s = battery.value;
         if (Analysis.shouldRecord(last, s)) {
             if (!s.plugged() && last != null && last.plugged()) notifications.cancel(ALERT);
@@ -120,9 +147,33 @@ public final class RecorderService extends Service {
         Runnable listener = Journal.get(this).listener;
         if (listener != null) listener.run();
     }
+    static void clearHistory(Context app) {
+        if (active != null) active.clearing = true;
+        app.stopService(new Intent(app, RecorderService.class));
+        Journal.get(app).clear();
+    }
+    static void checkpoint() {
+        if (active != null && !active.clearing) active.captureEnd();
+    }
+    private void captureEnd() {
+        Battery b = Battery.read(this, last == null);
+        if (b != null && (last == null || b.value.time > last.time)) {
+            last = b.value;
+            Journal.get(this).add(last);
+        }
+    }
     @Override public void onDestroy() {
         if (active == this) {
+            if (!clearing) {
+                captureEnd();
+                Journal.get(this).finishUsage();
+            }
             active = null;
+            if (appOps != null) {
+                try { appOps.stopWatchingMode(permissionChanged); }
+                catch (RuntimeException unsupported) { /* Nothing else to unregister for this op. */ }
+            }
+            unregisterReceiver(screenChanges);
             unregisterReceiver(changes);
             handler.removeCallbacks(tick);
             notifications.cancel(ALERT);
