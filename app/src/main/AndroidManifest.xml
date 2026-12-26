@@ -27,7 +27,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <service android:name=".UpdateJob" android:exported="true"
+        <service android:name=".UpdateJob" android:exported="true" android:enabled="@bool/updates_enabled"
             android:permission="android.permission.BIND_JOB_SERVICE" />
         <provider android:name=".UpdateProvider" android:authorities="${applicationId}.updates"
             android:exported="false" android:grantUriPermissions="true" />

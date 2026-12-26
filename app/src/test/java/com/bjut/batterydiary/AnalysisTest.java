@@ -89,12 +89,20 @@ public class AnalysisTest {
     }
     @Test public void chargingAlertDoesNotRepeatUntilUnplugged() {
         Alert alert = new Alert();
-        assertFalse(alert.update(point(0, 79, 1, 0), true));
-        assertFalse(alert.update(point(1, 81, 1, 0), false));
-        assertTrue(alert.update(point(2, 81, 1, 0), true));
-        assertFalse(alert.update(point(3, 79, 1, 0), true));
-        assertFalse(alert.update(point(4, 80, 1, 0), true));
-        assertFalse(alert.update(point(5, 80, 0, 0), true));
-        assertTrue(alert.update(point(6, 80, 1, 0), true));
+        assertFalse(alert.update(point(0, 79, 1, 0), true, 80));
+        assertFalse(alert.update(point(1, 81, 1, 0), false, 80));
+        assertTrue(alert.update(point(2, 81, 1, 0), true, 80));
+        assertFalse(alert.update(point(3, 79, 1, 0), true, 80));
+        assertFalse(alert.update(point(4, 80, 1, 0), true, 80));
+        assertFalse(alert.update(point(5, 80, 0, 0), true, 80));
+        assertTrue(alert.update(point(6, 80, 1, 0), true, 80));
+    }
+    @Test public void customThresholdHonorsCrossingsAndKeepsTheLatchWhenEdited() {
+        Alert alert = new Alert();
+        assertFalse(alert.update(point(0, 81, 1, 0), true, 90));
+        assertTrue(alert.update(point(1, 91, 1, 0), true, 90));
+        assertFalse(alert.update(point(2, 92, 1, 0), true, 85));
+        assertFalse(alert.update(point(3, 95, 0, 0), true, 85));
+        assertTrue(alert.update(point(4, 100, 1, 0), true, 100));
     }
 }

@@ -21,7 +21,9 @@ public final class RecorderService extends Service {
     private static final String CHANNEL = "recording", REMINDER = "charge80";
     private static final String STOP = "com.bjut.batterydiary.STOP";
     private static final int ONGOING = 1, ALERT = 2;
-    static final String ALERT_KEY = "alert80", DESIGN_KEY = "design";
+    // Preserve the original preference and channel IDs across upgrades.
+    static final String ALERT_KEY = "alert80", TARGET_KEY = "alertTarget", DESIGN_KEY = "design";
+    static final int MIN_TARGET = 50, MAX_TARGET = 100;
     private static RecorderService active;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Analysis.Alert latch = new Analysis.Alert();
@@ -44,6 +46,10 @@ public final class RecorderService extends Service {
         return c.getSharedPreferences("settings", MODE_PRIVATE);
     }
     static boolean running() { return active != null; }
+    static int alertTarget(Context c) {
+        int target = prefs(c).getInt(TARGET_KEY, 80);
+        return target >= MIN_TARGET && target <= MAX_TARGET ? target : 80;
+    }
     static boolean canAlert(Context c) {
         NotificationManager nm = c.getSystemService(NotificationManager.class);
         NotificationChannel ch = nm.getNotificationChannel(REMINDER);
@@ -83,7 +89,7 @@ public final class RecorderService extends Service {
         notifications.createNotificationChannel(new NotificationChannel(CHANNEL,
                 "连续记录", NotificationManager.IMPORTANCE_LOW));
         notifications.createNotificationChannel(new NotificationChannel(REMINDER,
-                "充电到 80% 提醒", NotificationManager.IMPORTANCE_HIGH));
+                "充电提醒", NotificationManager.IMPORTANCE_HIGH));
         try {
             startForeground(ONGOING, ongoing("正在读取电池信息"));
         } catch (RuntimeException e) {
@@ -116,7 +122,7 @@ public final class RecorderService extends Service {
         PendingIntent stop = PendingIntent.getService(this, 1,
                 new Intent(this, RecorderService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL)
-                .setSmallIcon(R.drawable.ic_status).setContentTitle("电池日记 · 记录中")
+                .setSmallIcon(R.drawable.ic_status).setContentTitle(getString(R.string.app_name) + " · 记录中")
                 .setContentText(state).setContentIntent(openApp()).setOngoing(true)
                 .setOnlyAlertOnce(true).setShowWhen(false)
                 .addAction(new Notification.Action.Builder(null, "停止记录", stop).build()).build();
@@ -135,9 +141,10 @@ public final class RecorderService extends Service {
             notifications.notify(ONGOING, ongoing(label));
             shown = label;
         }
-        if (latch.update(s, prefs(this).getBoolean(ALERT_KEY, false) && canAlert(this))) {
+        int target = alertTarget(this);
+        if (latch.update(s, prefs(this).getBoolean(ALERT_KEY, false) && canAlert(this), target)) {
             notifications.notify(ALERT, new Notification.Builder(this, REMINDER)
-                    .setSmallIcon(R.drawable.ic_status).setContentTitle("电量已达到 80%")
+                    .setSmallIcon(R.drawable.ic_status).setContentTitle("电量已达到 " + target + "%")
                     .setContentText("当前电量 " + s.level + "%，可以按需断开电源。")
                     .setContentIntent(openApp()).setAutoCancel(true).build());
         }

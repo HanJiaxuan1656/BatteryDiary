@@ -101,6 +101,70 @@ public class UsageReportTest {
         assertEquals(1, r.days.get(DATE.minusDays(1)).drop, .001);
         assertEquals(2, r.total.drop, .001);
     }
+    @Test public void coverageUsesElapsedTimeAndNeverCreditsGapsOrStopsToApps() {
+        Range firstHour = new Range(null, DAY, ZERO + Analysis.HOUR, ZONE);
+        List<Sample> rows = Arrays.asList(on(ZERO, 90), on(ZERO+15*MINUTE, 88),
+                on(ZERO+40*MINUTE, 82), on(ZERO+55*MINUTE, 80),
+                s(ZERO+60*MINUTE, 75, Sample.UNLOCKED, 0, true));
+        UsageReport report = new UsageReport(firstHour, rows,
+                Collections.singletonList(new Span(ZERO, firstHour.to, "game")));
+        assertEquals(50, report.coverage(), .001);
+        assertEquals(1, report.longGaps);
+        assertEquals(6, report.gapNetDrop);
+        assertEquals(4, report.total.drop, .001);
+        assertEquals(4, report.attributed, .001);
+        assertEquals(30*MINUTE, report.identified);
+        assertEquals(8, report.total.litRate(), .001);
+        assertTrue(Double.isNaN(UsageReport.summary(new Range(null, DAY, ZERO, ZONE), rows).coverage()));
+    }
+    @Test public void overnightGapIsNetChangeOnlyAndNotSplitAcrossDaysOrStops() {
+        Range night = TODAY.lastNight();
+        List<Sample> rows = Arrays.asList(s(night.from, 85, Sample.OFF, 0, true),
+                s(night.to, 77, Sample.OFF, 0, false));
+        assertEquals(8*Analysis.HOUR, night.to-night.from);
+        UsageReport r = UsageReport.summary(night, rows);
+        assertEquals(8, r.gapNetDrop);
+        assertEquals(0, r.total.covered);
+        assertEquals(0, r.total.offDrop, 0);
+        assertEquals(0, UsageReport.summary(TODAY, rows).longGaps);
+        assertEquals(0, UsageReport.summary(night, Arrays.asList(rows.get(0),
+                s(night.to, 77, Sample.OFF, 0, true))).longGaps);
+        assertEquals(-3, UsageReport.summary(night, Arrays.asList(rows.get(0),
+                s(night.to, 88, Sample.OFF, 0, false))).gapNetDrop);
+        assertEquals(NINE-6*Analysis.HOUR, new Range(null, DAY, NINE-6*Analysis.HOUR, ZONE).lastNight().to);
+    }
+    @Test public void screenOffRateExcludesChargingLockAndShortObservations() {
+        List<Sample> rows = new ArrayList<>();
+        for (int i=0; i<=6; ++i) rows.add(s(ZERO+15*i*MINUTE, 90-i,
+                i == 5 ? Sample.LOCKED : Sample.OFF, i == 4 ? 1 : 0, i==0));
+        Totals t = UsageReport.summary(TODAY.lastNight(), rows).total;
+        assertEquals(Analysis.HOUR, t.offBattery);
+        assertEquals(4, t.offRate(), .001);
+        assertEquals(1, t.lockedDrop, .001);
+        assertTrue(Double.isNaN(t.litRate()));
+        assertTrue(Double.isNaN(UsageReport.summary(TODAY, rows.subList(0, 4)).total.offRate()));
+    }
+    @Test public void homeUsesOnlyRecentReadingsForTheChartAndAllOfTodayForTotals() {
+        List<Sample> rows = new ArrayList<>(Arrays.asList(on(NINE, 90), on(NINE+10*MINUTE, 89),
+                on(TODAY.to-10*MINUTE, 75), on(TODAY.to, 72)));
+        Journal.Overview home = new Journal.Overview(rows, TODAY, 6*Analysis.HOUR);
+        assertEquals(2, home.recent.size());
+        assertEquals(20*MINUTE, home.today.total.unlocked);
+        assertEquals(4, home.today.total.drop, .001);
+        assertEquals(14, home.today.gapNetDrop);
+    }
+    @Test public void comparisonIncludesTodayAndWeightsByTimeNotByDailyAverages() {
+        long earlier = NINE-8*Analysis.DAY;
+        Journal.Comparison c = new Journal.Comparison(Arrays.asList(
+                on(earlier, 80), on(earlier+10*MINUTE, 77),
+                s(NINE, 70, Sample.UNLOCKED, 0, true), on(NINE+15*MINUTE, 69),
+                on(NINE+30*MINUTE, 68)), TODAY);
+        assertEquals(1, c.week.days.size());
+        assertEquals(2, c.month.days.size());
+        assertEquals(4, c.week.total.litRate(), .001);
+        assertEquals(7.5, c.month.total.litRate(), .001);
+        assertEquals(0, c.month.longGaps);
+    }
     @Test public void calendarUsesLocalMidnightsAndThirtyDayLimit() {
         Range week = new Range(DATE, WEEK, TODAY.to, ZONE);
         assertEquals(LocalDate.of(2026,12,21), week.first);
@@ -113,6 +177,9 @@ public class UsageReportTest {
         LocalDate dst = LocalDate.of(2026, 3, 8);
         Range day = new Range(dst, DAY, dst.plusDays(1).atStartOfDay(ny).toInstant().toEpochMilli(), ny);
         assertEquals(23 * Analysis.HOUR, day.to - day.from);
+        assertEquals(7 * Analysis.HOUR, day.lastNight().to - day.lastNight().from);
+        assertEquals((7 * 24 - 1) * Analysis.HOUR, day.to - day.recentDays(7).from);
+        assertEquals(dst.minusDays(29), day.recentDays(30).first);
     }
     @Test public void aBriefSwitchAtAnIntegerDropDoesNotTakeTheWholePercent() {
         List<Sample> samples = Arrays.asList(on(NINE, 80), on(NINE+MINUTE, 80),

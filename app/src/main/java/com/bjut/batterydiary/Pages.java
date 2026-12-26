@@ -29,16 +29,16 @@ final class Pages {
         this.app = app; this.ui = ui; this.body = body; this.rows = rows;
     }
     private void heading(LinearLayout box, String title) {
-        ui.add(box, ui.text(title, 17, INK, true), 0);
+        ui.add(box, ui.text(title, 17, ui.ink, true), 0);
     }
     private void empty(LinearLayout box, String title, String hint) {
         LinearLayout message = ui.column();
         message.setGravity(Gravity.CENTER);
         ui.pad(message, 4, 15);
-        ImageView icon = ui.icon(R.drawable.ic_chart, GREEN, 10);
-        icon.setBackground(ui.shape(MINT, 21));
+        ImageView icon = ui.icon(R.drawable.ic_chart, ui.green, 10);
+        icon.setBackground(ui.shape(ui.mint, 21));
         message.addView(icon, ui.dp(42), ui.dp(42));
-        TextView t = ui.text(title, 15, INK, true);
+        TextView t = ui.text(title, 15, ui.ink, true);
         t.setGravity(Gravity.CENTER);
         ui.add(message, t, 10);
         TextView desc = ui.note(hint);
@@ -52,7 +52,7 @@ final class Pages {
         box.addView(plot, p);
     }
 
-    void overview() {
+    void overview(UsageReport today, UsageReport night, Runnable openToday) {
         LinearLayout hero = ui.card(body, 0);
         hero.setBackground(ui.shape(PINE, 26));
         ui.pad(hero, 20, 20);
@@ -78,12 +78,15 @@ final class Pages {
         TextView volts = ui.metric(metrics, "电压");
         TextView watts = ui.metric(metrics, "净功率");
         app.controls(body, 12);
+        if (today.total.covered > 0 || today.longGaps > 0 || night.total.offBattery > 0 || night.longGaps > 0) {
+            dailySummary(today, night, openToday);
+        }
         LinearLayout history = ui.card(body, 12);
         LinearLayout label = ui.row();
-        ui.weight(label, ui.text("近 6 小时", 17, INK, true));
-        label.addView(ui.text("查看趋势  ›", 14, GREEN, true));
+        ui.weight(label, ui.text("近 6 小时", 17, ui.ink, true));
+        label.addView(ui.text("查看趋势  ›", 14, ui.green, true));
         ui.add(history, label, 0);
-        ui.action(history, WHITE, 22, () -> { app.metric = 0; app.window = 0; app.navigate(1); });
+        ui.action(history, ui.surface, 22, () -> { app.metric = 0; app.window = 0; app.navigate(1); });
         if (rows.size() < 2) {
             empty(history, rows.isEmpty() ? "还没有电量曲线" : "已记录第一个采样点",
                     running ? "再记录一会儿，就能看到电量变化。" : "开启连续记录，从现在开始积累数据。");
@@ -124,6 +127,36 @@ final class Pages {
         };
     }
 
+    private void dailySummary(UsageReport today, UsageReport night, Runnable openToday) {
+        LinearLayout card = ui.card(body, 12);
+        LinearLayout label = ui.row();
+        ui.weight(label, ui.text("今日用电", 17, ui.ink, true));
+        label.addView(ui.text("查看分析  ›", 14, ui.green, true));
+        ui.add(card, label, 0);
+        ui.action(card, ui.surface, 22, openToday);
+        UsageReport.Totals t = today.total;
+        if (t.covered > 0) {
+            LinearLayout stats = ui.row();
+            ui.metric(stats, "解锁亮屏").setText(time(t.unlocked));
+            ui.metric(stats, "累计掉电").setText(pct(t.drop));
+            ui.metric(stats, "亮屏掉电率").setText(rate(t.litRate()));
+            ui.add(card, stats, 12);
+            ui.add(card, ui.note("今日记录覆盖率 " + coverage(today)), 10);
+        } else ui.add(card, ui.note(today.longGaps > 0 ? gapNote(today) : "今天还没有连续采样。"), 8);
+        if (night.total.offBattery == 0 && night.longGaps == 0) return;
+        ui.divider(card, 10);
+        String period = date(night.range.from, "HH:mm") + " – " + date(night.range.to, "HH:mm");
+        LinearLayout nightTitle = ui.row();
+        ui.weight(nightTitle, ui.text("昨夜待机  ·  " + period, 14, ui.ink, true));
+        nightTitle.addView(ui.text("覆盖 " + coverage(night), 12, ui.muted, false));
+        ui.add(card, nightTitle, 10);
+        if (night.total.offBattery > 0) {
+            ui.add(card, ui.note("未接电息屏 " + time(night.total.offBattery)
+                    + "，期间掉电 " + pct(night.total.offDrop)), 4);
+        }
+        if (night.longGaps > 0) ui.add(card, ui.note(gapNote(night)), 4);
+    }
+
     void trends() {
         ui.add(body, ui.segment(new String[]{"6 小时", "24 小时", "7 天"}, app.window,
                 i -> { app.window = i; app.reload(true); }), 0);
@@ -158,30 +191,30 @@ final class Pages {
             boolean plugged = s.first.plugged();
             if (app.filter == 1 && !plugged || app.filter == 2 && plugged) continue;
             if (++count > app.limit) {
-                TextView more = ui.text("显示更多记录", 14, GREEN, true);
+                TextView more = ui.text("显示更多记录", 14, ui.green, true);
                 more.setGravity(Gravity.CENTER); ui.pad(more, 0, 15);
-                ui.action(more, MINT, 14, () -> { app.limit += 30; app.reload(false); });
+                ui.action(more, ui.mint, 14, () -> { app.limit += 30; app.reload(false); });
                 ui.add(body, more, 12);
                 break;
             }
             String day = date(s.first.time, "M 月 d 日   E");
-            if (!day.equals(previous)) ui.add(body, ui.text(day, 14, MUTED, true), 20);
+            if (!day.equals(previous)) ui.add(body, ui.text(day, 14, ui.muted, true), 20);
             previous = day;
             LinearLayout tile = ui.row();
             ui.pad(tile, 16, 17);
             ImageView icon = ui.icon(plugged ? R.drawable.ic_charge : R.drawable.ic_discharge,
-                    plugged ? GREEN : 0xff4263aa, 10);
-            icon.setBackground(ui.shape(plugged ? MINT : 0xffeaf0ff, 15));
+                    plugged ? ui.green : app.getColor(R.color.blue), 10);
+            icon.setBackground(ui.shape(plugged ? ui.mint : app.getColor(R.color.blue_tint), 15));
             tile.addView(icon, ui.dp(42), ui.dp(42));
             LinearLayout label = ui.column();
             ui.pad(label, 12, 0);
             String mode = plugged ? "接电" : "放电";
-            ui.add(label, ui.text(mode + "  " + s.first.level + "% → " + s.last.level + "%", 16, INK, true), 0);
+            ui.add(label, ui.text(mode + "  " + s.first.level + "% → " + s.last.level + "%", 16, ui.ink, true), 0);
             String end = s.running ? "现在" : date(s.last.time, day.equals(date(s.last.time, "M 月 d 日   E")) ? "HH:mm" : "M/d HH:mm");
             ui.add(label, ui.note(date(s.first.time,"HH:mm") + " – " + end + "   ·   " + duration(s.duration())), 5);
             ui.weight(tile, label);
-            tile.addView(ui.text("›", 22, MUTED, false));
-            ui.action(tile, WHITE, 19, () -> details(s));
+            tile.addView(ui.text("›", 22, ui.muted, false));
+            ui.action(tile, ui.surface, 19, () -> details(s));
             ui.add(body, tile, 10);
         }
         if (count == 0) empty(ui.card(body, 14), "暂无符合条件的日记",
@@ -244,8 +277,8 @@ final class Pages {
         heading(info, "电池容量");
         LinearLayout edit = ui.row();
         ui.pad(edit, 0, 15);
-        ui.weight(edit, ui.text("设计容量", 14, MUTED, false));
-        edit.addView(ui.text(design > 0 ? design + " mAh  ›" : "填写容量  ›", 15, GREEN, true));
+        ui.weight(edit, ui.text("设计容量", 14, ui.muted, false));
+        edit.addView(ui.text(design > 0 ? design + " mAh  ›" : "填写容量  ›", 15, ui.green, true));
         ui.action(edit, 0, 10, app::askDesign);
         ui.add(info, edit, 3);
         ui.divider(info);

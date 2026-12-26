@@ -19,8 +19,12 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.os.BatteryManager;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.NumberPicker;
+import android.widget.Switch;
 import android.widget.TextView;
 import org.junit.After;
 import org.junit.Before;
@@ -179,9 +183,105 @@ public class AndroidTest {
         click("健康"); shows("填写容量"); shows("86 次");
         draw("health");
         screen.get().navigate(4); shows("系统通知设置");
-        shows("手动检查更新"); shows("自动检查更新"); shows(BuildConfig.VERSION_NAME);
+        if (MainActivity.PREVIEW) {
+            shows("离线体验版");
+            assertNull(find(content(), "检查更新"));
+        } else {
+            shows("手动检查更新"); shows("自动检查更新");
+        }
+        shows(BuildConfig.VERSION_NAME);
         assertFalse(UpdateJob.enabled(app));
         draw("settings");
+    }
+    @Test public void previewIsIsolatedAndHasNoInternetOrInstallerPermission() throws Exception {
+        PackageInfo info = app.getPackageManager().getPackageInfo(app.getPackageName(),
+                android.content.pm.PackageManager.GET_PERMISSIONS);
+        List<String> permissions = java.util.Arrays.asList(info.requestedPermissions);
+        assertEquals(!MainActivity.PREVIEW, app.getResources().getBoolean(R.bool.updates_enabled));
+        assertEquals(MainActivity.PREVIEW, app.getPackageName().endsWith(".preview"));
+        for (String name : new String[]{android.Manifest.permission.INTERNET,
+                android.Manifest.permission.ACCESS_NETWORK_STATE, android.Manifest.permission.REQUEST_INSTALL_PACKAGES}) {
+            assertEquals(name, !MainActivity.PREVIEW, permissions.contains(name));
+        }
+    }
+    @Test public void targetPickerPersistsWithoutOptingInAndServiceUsesTarget() throws Exception {
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        shows("充到 80% 提醒");
+        screen.get().navigate(4);
+        click("充电提醒阈值");
+        AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+        ViewGroup custom = dialog.findViewById(android.R.id.custom);
+        NumberPicker picker = (NumberPicker)((ViewGroup)custom.getChildAt(0)).getChildAt(0);
+        assertEquals(80, picker.getValue());
+        picker.setValue(92);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        shows("充到 92% 提醒");
+        assertEquals(92, RecorderService.alertTarget(app));
+        assertFalse(RecorderService.prefs(app).getBoolean(RecorderService.ALERT_KEY, false));
+        RecorderService.prefs(app).edit().putBoolean(RecorderService.ALERT_KEY, true).commit();
+        NotificationManager nm = app.getSystemService(NotificationManager.class);
+        shadowOf(nm).setNotificationsEnabled(true);
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(), 0, 1);
+            app.sendStickyBroadcast(reading(91, 1));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNull(shadowOf(nm).getNotification(2));
+            app.sendStickyBroadcast(reading(92, 1));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals("电量已达到 92%", shadowOf(nm).getNotification(2).extras
+                    .getCharSequence(android.app.Notification.EXTRA_TITLE).toString());
+        } finally { service.onDestroy(); }
+    }
+    private void summaryScreen(String file) throws Exception {
+        usageAccess(false);
+        long now = System.currentTimeMillis();
+        long midnight = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        for (int i=0; i<=6; i++) {
+            journal.add(new Sample(midnight - (60-i*10)*Analysis.MINUTE, 97-i/4, 0,
+                    310, 3900, -50000, 3500000, i==0, Sample.OFF));
+        }
+        long start = Math.max(midnight+1, now-128*Analysis.MINUTE);
+        for (int i=0; i<=128; i++) {
+            journal.add(new Sample(start+(now-start)*i/128, 96-i*22/128, 0,
+                    310, 3900, -1200000, 3500000, i==0, Sample.UNLOCKED));
+        }
+        read();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        shows("今日用电"); shows("昨夜待机"); shows("未接电息屏 1 小时，期间掉电 1.0%");
+        draw(file);
+        click("分析"); shows("按日"); click("按月"); shows("每日明细");
+        click("概览"); shows("今日用电"); click("今日用电"); shows("按日");
+        assertTrue(find(content(), "按日").isSelected());
+        shows("记录覆盖率"); shows("授权应用统计"); draw(file+"-analysis");
+    }
+    @Test public void overviewSummarizesWithoutUsagePermissionAndLinksToToday() throws Exception {
+        summaryScreen("today");
+    }
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-xhdpi")
+    public void overnightSleepGapDoesNotBecomeStandbyOrAppLoss() throws Exception {
+        UsageReport.Range night = new UsageReport.Range(null, UsageReport.DAY,
+                System.currentTimeMillis(), ZoneId.systemDefault()).lastNight();
+        journal.add(new Sample(night.from, 80, 0, 300, 3900, 0, 3400000, true, Sample.OFF));
+        journal.add(new Sample(night.to, 72, 0, 300, 3900, 0, 3000000, false, Sample.UNLOCKED));
+        read();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        shows("昨夜待机"); shows("净降 8 个百分点"); shows("覆盖 0.0%");
+        assertNull(find(content(), "期间掉电"));
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(60));
+        View summary = find(content(), "净降 8 个百分点");
+        summary.requestRectangleOnScreen(new android.graphics.Rect(0,0, 1, summary.getHeight()), true);
+        draw("overnight-gap");
+    }
+    @Test @Config(qualifiers = "zh-rCN-w390dp-h844dp-night-xxhdpi")
+    public void darkModeUsesNightResources() throws Exception {
+        summaryScreen("night");
+        Ui palette = new Ui(screen.get());
+        assertTrue(android.graphics.Color.luminance(palette.surface) < .1);
+        assertTrue(android.graphics.Color.luminance(palette.ink) > .6);
+        click("趋势"); shows("有效采样"); draw("night-chart");
+        click("日记"); shows("放电  "); draw("night-diary");
+        screen.get().navigate(4); draw("night-settings");
     }
     @Test public void recordingControlStartsServiceFromHome() throws Exception {
         screen = Robolectric.buildActivity(MainActivity.class).setup();
@@ -190,6 +290,56 @@ public class AndroidTest {
         Intent started = shadowOf(app).getNextStartedService();
         assertNotNull(started);
         assertEquals(RecorderService.class.getName(), started.getComponent().getClassName());
+    }
+    private Switch toggle(String title) throws Exception {
+        shows(title);
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(60));
+        View row = find(content(), title, true);
+        while (!row.isClickable()) row = (View) row.getParent();
+        ViewGroup group = (ViewGroup) row;
+        return (Switch) group.getChildAt(group.getChildCount()-1);
+    }
+    // Use real touch events: performClick alone misses Switch's thumb-drag path.
+    private void gesture(Switch sw, boolean drag, boolean cancel) {
+        long down = SystemClock.uptimeMillis();
+        boolean checked = sw.isChecked();
+        float[] path = drag ? new float[]{.21f,.49f,.83f,.95f,.95f} : new float[]{.21f,.21f};
+        for (int i=0; i<path.length; i++) {
+            int action = i == 0 ? MotionEvent.ACTION_DOWN : i < path.length-1 ? MotionEvent.ACTION_MOVE
+                    : cancel ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP;
+            float x = sw.getWidth() * (checked ? 1-path[i] : path[i]);
+            MotionEvent e = MotionEvent.obtain(down, down+i*40L, action, x, sw.getHeight()/2f, 0);
+            try { assertTrue(sw.dispatchTouchEvent(e)); } finally { e.recycle(); }
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(40));
+        }
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(250));
+    }
+    @Test public void tapAndDragEachRequestRecordingOnceAndCancelDoesNothing() throws Exception {
+        shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS);
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        Switch sw = toggle("连续记录");
+        gesture(sw, true, true);
+        assertNull(shadowOf(app).getNextStartedService());
+        for (boolean drag : new boolean[]{true, false}) {
+            gesture(sw, drag, false);
+            Intent started = shadowOf(app).getNextStartedService();
+            assertNotNull(started);
+            assertEquals(RecorderService.class.getName(), started.getComponent().getClassName());
+            assertNull(shadowOf(app).getNextStartedService());
+            assertFalse(sw.isChecked()); // No service callback yet.
+        }
+    }
+    @Test public void draggingReminderAndUpdateSwitchesChangesPreferences() throws Exception {
+        shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS);
+        shadowOf(app.getSystemService(NotificationManager.class)).setNotificationsEnabled(true);
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        gesture(toggle("充到 80% 提醒"), true, false);
+        assertTrue(RecorderService.prefs(app).getBoolean(RecorderService.ALERT_KEY, false));
+        if (MainActivity.PREVIEW) return; // No update service or controls in the offline build.
+        UpdateJob.configure(app, true);
+        screen.get().navigate(4);
+        gesture(toggle("自动检查更新"), true, false);
+        assertFalse(UpdateJob.enabled(app));
     }
     @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-xhdpi")
     public void compactPhoneWithoutChargeCounter() throws Exception {
@@ -265,6 +415,7 @@ public class AndroidTest {
         click("授权应用统计");
         AlertDialog prompt = ShadowAlertDialog.getLatestAlertDialog();
         assertTrue(prompt.isShowing());
+        assertTrue(shadowOf(prompt).getMessage().toString().contains("“" + app.getString(R.string.app_name) + "”"));
         prompt.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
         shadowOf(Looper.getMainLooper()).idle();
         assertEquals(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS,
@@ -317,7 +468,9 @@ public class AndroidTest {
         assertEquals(27, r.attributed, .001);
         screen = Robolectric.buildActivity(MainActivity.class).setup();
         click("分析"); shows("按日");
-        click("‹"); shows("王者荣耀"); shows("微信"); draw("usage");
+        click("‹"); shows("王者荣耀"); shows("微信");
+        shows("前台期间掉电排行"); shows("约 22.4%"); shows("占总掉电 82.9%");
+        shows("记录覆盖率 " + Ui.coverage(r)); draw("usage");
         click("王者荣耀");
         AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
         assertTrue(dialog.isShowing());
@@ -330,6 +483,14 @@ public class AndroidTest {
         shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100));
         draw("usage-detail", details);
         dialog.dismiss();
+        click("近 7 天与 30 天对比");
+        AlertDialog comparison = ShadowAlertDialog.getLatestAlertDialog();
+        View table = comparison.getWindow().getDecorView();
+        await(() -> find(table, "14.7%/h") != null);
+        assertNotNull(find(table, "近 30 天"));
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100));
+        draw("comparison", table);
+        comparison.dismiss();
         click("按周"); shows("每日明细"); draw("usage-week");
         click("按月"); await(() -> find(content(), "按月").isSelected()); shows("每日明细");
         journal.clear();

@@ -20,6 +20,7 @@ import android.view.WindowInsets;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.NumberPicker;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -30,11 +31,13 @@ import static com.bjut.batterydiary.RecorderService.*;
 import static com.bjut.batterydiary.Ui.*;
 
 public final class MainActivity extends Activity {
+    static final boolean PREVIEW = "preview".equals(BuildConfig.BUILD_TYPE);
     private static final String[] TITLES = {"电池日记", "用电趋势", "充放电日记", "电池健康", "设置", "用电分析"};
     private static final String[] TABS = {"概览", "趋势", "日记", "健康", "分析"};
     private static final int[] ICONS = {R.drawable.ic_overview, R.drawable.ic_chart,
             R.drawable.ic_journal, R.drawable.ic_health, R.drawable.ic_usage};
-    private static final int SETTINGS = 4, USAGE = 5;
+    private static final int SETTINGS = 4;
+    static final int USAGE = 5;
     static final long[] WINDOWS = {6 * Analysis.HOUR, Analysis.DAY, 7 * Analysis.DAY};
     private static final int ALERT_REQUEST = 80, TRACK_REQUEST = 81, UPDATE_REQUEST = 82;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -68,7 +71,7 @@ public final class MainActivity extends Activity {
         preferences = prefs(this);
         updates = new UpdateController(this);
         LinearLayout root = ui.column();
-        root.setBackgroundColor(PAPER);
+        root.setBackgroundColor(ui.paper);
         if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
             root.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -90,7 +93,7 @@ public final class MainActivity extends Activity {
         root.addView(scroll, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
         ui.divider(root);
         tabs = ui.row();
-        tabs.setBackgroundColor(WHITE);
+        tabs.setBackgroundColor(ui.surface);
         ui.pad(tabs, 6, 5);
         ui.add(root, tabs, 0);
         setContentView(root);
@@ -109,7 +112,7 @@ public final class MainActivity extends Activity {
         journal.listener = journalChanged;
         reload(false);
         handler.postDelayed(liveRefresh, 5000);
-        updates.start();
+        if (!PREVIEW) updates.start();
     }
     @Override protected void onStop() {
         if (journal.listener == journalChanged) journal.listener = null;
@@ -120,7 +123,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (UpdateJob.enabled(this)) updates.check(false);
+        if (!PREVIEW && UpdateJob.enabled(this)) updates.check(false);
     }
     @Override public void onBackPressed() {
         if (page == SETTINGS) navigate(previous);
@@ -138,7 +141,7 @@ public final class MainActivity extends Activity {
     private void chrome() {
         header.removeAllViews();
         if (page == SETTINGS) header.addView(headerButton(R.drawable.ic_back, "返回", () -> navigate(previous)));
-        TextView title = ui.text(TITLES[page], 25, INK, true);
+        TextView title = ui.text(page == 0 ? getString(R.string.app_name) : TITLES[page], 25, ui.ink, true);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         if (page == SETTINGS) title.setPadding(ui.dp(12), 0, 0, 0);
         ui.weight(header, title);
@@ -146,11 +149,11 @@ public final class MainActivity extends Activity {
         tabs.removeAllViews();
         tabs.setVisibility(page == SETTINGS ? View.GONE : View.VISIBLE);
         for (int i = 0; i < TABS.length; i++) {
-            int index = i == 4 ? USAGE : i, color = page == index ? GREEN : MUTED;
+            int index = i == 4 ? USAGE : i, color = page == index ? ui.green : ui.muted;
             LinearLayout item = ui.column();
             item.setGravity(Gravity.CENTER);
             ImageView icon = ui.icon(ICONS[i], color, 5);
-            if (index == page) icon.setBackground(ui.shape(MINT, 16));
+            if (index == page) icon.setBackground(ui.shape(ui.mint, 16));
             item.addView(icon, ui.dp(54), ui.dp(33));
             TextView caption = ui.text(TABS[i], 12, color, page == index);
             caption.setGravity(Gravity.CENTER);
@@ -162,10 +165,10 @@ public final class MainActivity extends Activity {
         }
     }
     private View headerButton(int icon, String label, Runnable click) {
-        ImageView button = ui.icon(icon, INK, 12);
+        ImageView button = ui.icon(icon, ui.ink, 12);
         button.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         button.setContentDescription(label);
-        ui.action(button, WHITE, 24, click);
+        ui.action(button, ui.surface, 24, click);
         button.setLayoutParams(new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
         return button;
     }
@@ -193,24 +196,34 @@ public final class MainActivity extends Activity {
             });
             return;
         }
-        long range = page == 0 ? WINDOWS[0] : page == 1 ? WINDOWS[window] : 30 * Analysis.DAY;
+        if (page == 0) {
+            journal.overview(WINDOWS[0], data -> {
+                if (key != request || !preparePage(data != null)) return;
+                pages = new Pages(this, ui, body, data.recent);
+                pages.overview(data.today, data.night, usage::openToday);
+                pages.live.accept(Battery.read(this, false));
+            });
+            return;
+        }
+        long range = page == 1 ? WINDOWS[window] : 30 * Analysis.DAY;
         journal.load(System.currentTimeMillis() - range, data -> {
-            if (key != request) return;
-            body.removeAllViews();
-            pages = null;
-            if (data == null || journal.error) {
-                ui.add(body, ui.text("本地记录读写失败，请检查剩余存储空间。", 14, RED, false), 8);
-                if (data == null) return;
-            }
+            if (key != request || !preparePage(data != null)) return;
             pages = new Pages(this, ui, body, data);
             switch (page) {
-                case 0: pages.overview(); break;
                 case 1: pages.trends(); break;
                 case 2: pages.diary(); break;
                 case 3: pages.health(); break;
             }
             if (pages.live != null) pages.live.accept(Battery.read(this, false));
         });
+    }
+    private boolean preparePage(boolean available) {
+        body.removeAllViews();
+        pages = null;
+        if (!available || journal.error) {
+            ui.add(body, ui.text("本地记录读写失败，请检查剩余存储空间。", 14, ui.danger, false), 8);
+        }
+        return available;
     }
 
     void setTracking() {
@@ -268,25 +281,53 @@ public final class MainActivity extends Activity {
         ui.divider(box);
         boolean on = preferences.getBoolean(ALERT_KEY, false);
         boolean blocked = on && !canAlert(this);
-        toggle(box, R.drawable.ic_bell, "充到 80% 提醒", blocked ? "通知已关闭，点此去设置" : "连续记录时生效，不会自动断电",
+        String detail = blocked ? "通知已关闭，点此去设置" : on && !running()
+                ? "已保存，开启连续记录后生效" : "连续记录时生效，不会自动断电";
+        toggle(box, R.drawable.ic_bell, "充到 " + alertTarget(this) + "% 提醒", detail,
                 on && !blocked, blocked ? this::notificationSettings : this::changeAlert);
+        if (page == SETTINGS) {
+            ui.divider(box);
+            actionRow(box, "充电提醒阈值", ui.green, this::chooseTarget);
+        }
+    }
+    private void chooseTarget() {
+        NumberPicker picker = new NumberPicker(this);
+        picker.setMinValue(MIN_TARGET);
+        picker.setMaxValue(MAX_TARGET);
+        picker.setWrapSelectorWheel(false);
+        picker.setFormatter(n -> n + "%");
+        picker.setValue(alertTarget(this));
+        picker.setDescendantFocusability(NumberPicker.FOCUS_BLOCK_DESCENDANTS);
+        LinearLayout box = ui.column();
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        box.addView(picker, WRAP_CONTENT, WRAP_CONTENT);
+        new AlertDialog.Builder(this).setTitle("充电提醒阈值")
+                .setMessage("仅在连续记录和提醒均开启时生效。每次接电最多提醒一次，不会自动断电。")
+                .setView(box).setNegativeButton("取消", null).setPositiveButton("保存", (dialog, which) -> {
+                    if (picker.getValue() == alertTarget(this)) return;
+                    preferences.edit().putInt(TARGET_KEY, picker.getValue()).apply();
+                    alertChanged();
+                    reload(false);
+                }).show();
     }
     private void toggle(LinearLayout box, int resource, String title, String detail, boolean checked, Runnable click) {
         LinearLayout row = ui.row();
         ui.pad(row, 0, 12);
-        ImageView icon = ui.icon(resource, GREEN, 8);
-        icon.setBackground(ui.shape(MINT, 14));
+        ImageView icon = ui.icon(resource, ui.green, 8);
+        icon.setBackground(ui.shape(ui.mint, 14));
         row.addView(icon, ui.dp(38), ui.dp(38));
         LinearLayout copy = ui.column();
         ui.pad(copy, 10, 0);
-        ui.add(copy, ui.text(title, 15, INK, true), 0);
-        ui.add(copy, ui.text(detail, 12, MUTED, false), 4);
+        ui.add(copy, ui.text(title, 15, ui.ink, true), 0);
+        ui.add(copy, ui.text(detail, 12, ui.muted, false), 4);
         ui.weight(row, copy);
         Switch control = new Switch(this);
         control.setChecked(checked);
-        control.setOnClickListener(v -> {
-            // A permission dialog or service start may still be pending.
-            control.setChecked(checked);
+        control.setOnCheckedChangeListener((button, requested) -> {
+            // A thumb drag changes the value without a click. Keep the confirmed
+            // state until the service or the permission dialog reports the result.
+            if (requested == checked) return;
+            button.setChecked(checked);
             click.run();
         });
         control.setFocusable(false);
@@ -306,31 +347,36 @@ public final class MainActivity extends Activity {
         else updates.start();
     }
     private void settings() {
-        LinearLayout updatesCard = ui.card(body, 0);
-        ui.pad(updatesCard, 16, 3);
-        actionRow(updatesCard, "手动检查更新", GREEN, () -> updates.check(true));
-        ui.divider(updatesCard);
-        toggle(updatesCard, R.drawable.ic_update, "自动检查更新", "约每 12 小时检查 GitHub，有新版时提醒",
-                UpdateJob.enabled(this), this::changeUpdates);
+        if (PREVIEW) {
+            ui.add(body, ui.note("离线体验版与正式版分别保存记录，不会互相覆盖。测试时请只开启一个版本的连续记录。"), 0);
+        } else {
+            LinearLayout updatesCard = ui.card(body, 0);
+            ui.pad(updatesCard, 16, 3);
+            actionRow(updatesCard, "手动检查更新", ui.green, () -> updates.check(true));
+            ui.divider(updatesCard);
+            toggle(updatesCard, R.drawable.ic_update, "自动检查更新", "约每 12 小时检查 GitHub，有新版时提醒",
+                    UpdateJob.enabled(this), this::changeUpdates);
+        }
         ui.add(body, ui.note("当前版本  " + BuildConfig.VERSION_NAME + (BuildConfig.DEBUG ? "  ·  调试版" : "")), 10);
         controls(body, 18);
         ui.add(body, ui.note("连续记录会启动前台服务，可从通知栏停止。系统休眠或限制后台运行时可能缺少记录，重启手机后需要重新开启。"), 12);
         LinearLayout data = ui.card(body, 20);
         ui.pad(data, 18, 6);
-        actionRow(data, "管理应用统计权限", INK, usage::permission);
+        actionRow(data, "管理应用统计权限", ui.ink, usage::permission);
         ui.divider(data);
-        actionRow(data, "电池日记自身耗电", INK, usage::validation);
+        actionRow(data, "电池日记自身耗电", ui.ink, usage::validation);
         ui.divider(data);
-        actionRow(data, "系统通知设置", INK, this::notificationSettings);
+        actionRow(data, "系统通知设置", ui.ink, this::notificationSettings);
         ui.divider(data);
-        actionRow(data, "清空电池日记", RED, () -> new AlertDialog.Builder(this)
+        actionRow(data, "清空电池日记", ui.danger, () -> new AlertDialog.Builder(this)
                 .setTitle("清空所有记录？").setMessage("将停止连续记录，并永久清除趋势、充放电日记、亮屏时间、应用使用记录和容量估算样本。设置会保留。")
                 .setNegativeButton("取消", null).setPositiveButton("停止并清空", (d, i) -> {
                     clearHistory(this);
                     navigate(0);
                 }).show());
-        ui.add(body, ui.note("电池和应用使用记录仅保存在本机，保留约 30 天。检查更新和下载时会连接 GitHub，不上传电池或应用数据。"), 12);
-        ui.add(body, ui.text("读数说明", 18, INK, true), 24);
+        ui.add(body, ui.note("电池和应用使用记录仅保存在本机，保留约 30 天。"
+                + (PREVIEW ? "体验版不联网。" : "检查更新和下载时会连接 GitHub，不上传电池或应用数据。")), 12);
+        ui.add(body, ui.text("读数说明", 18, ui.ink, true), 24);
         ui.add(body, ui.note("功率是电池端净电流绝对值与电压的乘积，不等于充电器输出。不同机型的电流方向和精度可能不同，缺少读数时显示“—”。"), 10);
         ui.add(body, ui.note("连续放电至少 10 分钟且电量下降至少 2 个百分点后，根据最近最多 3 小时的耗电速度估算续航。两次采样间隔超过 15 分钟时分段。"), 10);
     }
@@ -338,7 +384,7 @@ public final class MainActivity extends Activity {
         LinearLayout row = ui.row();
         ui.pad(row, 0, 14);
         ui.weight(row, ui.text(title, 15, color, true));
-        row.addView(ui.text("›", 20, MUTED, false));
+        row.addView(ui.text("›", 20, ui.muted, false));
         ui.action(row, 0, 10, click);
         ui.add(box, row, 0);
     }

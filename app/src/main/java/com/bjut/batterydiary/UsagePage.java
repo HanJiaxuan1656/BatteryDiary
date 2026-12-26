@@ -45,6 +45,12 @@ final class UsagePage {
         out.putInt("period", period);
     }
     Range range() { return new Range(selected, period, System.currentTimeMillis(), ZoneId.systemDefault()); }
+    void openToday() {
+        selected = null;
+        period = DAY;
+        limit = 12;
+        app.navigate(MainActivity.USAGE);
+    }
     private void select(LocalDate date, int mode) {
         selected = date == null || date.equals(LocalDate.now()) ? null : date;
         period = mode;
@@ -60,7 +66,7 @@ final class UsagePage {
         dialog.show();
     }
     private TextView button(String caption, int size, Runnable click) {
-        TextView b = ui.text(caption, size, GREEN, true);
+        TextView b = ui.text(caption, size, ui.green, true);
         b.setGravity(Gravity.CENTER);
         b.setMinimumHeight(ui.dp(46));
         b.setMinWidth(ui.dp(44));
@@ -87,14 +93,6 @@ final class UsagePage {
         ui.add(body, row, 4);
         if (r.clipped) ui.add(body, ui.note("仅显示最近 30 天内的部分。"), 4);
     }
-    private static String time(long ms) {
-        if (ms == 0) return "0 分钟";
-        if (ms < Analysis.MINUTE) return ms < 1000 ? "不足 1 秒" : ms / 1000 + " 秒";
-        return duration(ms);
-    }
-    private static String pct(double value) {
-        return value > 0 && value < .05 ? "<0.1%" : decimal(value, 1, "%");
-    }
     private void metric(LinearLayout row, String name, String value) {
         LinearLayout box = ui.column();
         TextView v = ui.number(20, WHITE);
@@ -103,7 +101,8 @@ final class UsagePage {
         ui.add(box, ui.text(name, 12, 0xffcce1d9, false), 2);
         ui.weight(row, box);
     }
-    private void hero(LinearLayout body, Totals t) {
+    private void hero(LinearLayout body, UsageReport report) {
+        Totals t = report.total;
         LinearLayout card = ui.card(body, 4);
         card.setBackground(ui.shape(PINE, 24));
         ui.add(card, ui.text("解锁亮屏时间", 14, LIME, true), 0);
@@ -115,16 +114,17 @@ final class UsagePage {
         metric(row, "亮屏掉电", t.covered == 0 ? "—" : pct(t.litDrop));
         metric(row, "锁屏及息屏", t.covered == 0 ? "—" : pct(t.offDrop + t.lockedDrop));
         ui.add(card, row, 10);
-        if (t.covered > 0) {
-            String rate = t.discharging < 10 * Analysis.MINUTE ? "" : "  ·  亮屏掉电 " + pct(t.litDrop * Analysis.HOUR / t.discharging) + "/h";
-            ui.add(body, ui.note("有效记录 " + time(t.covered) + rate), 10);
-            if (t.charging > 0) ui.add(body, ui.note("其中接电亮屏 " + time(t.charging) + "，只计时长。"), 4);
+        if (t.covered > 0 || report.longGaps > 0) {
+            ui.add(body, ui.note("记录覆盖率 " + coverage(report) + "  ·  有效记录 " + time(t.covered)), 10);
+            if (Double.isFinite(t.litRate())) ui.add(body, ui.note("未接电亮屏掉电 " + rate(t.litRate())), 4);
+            if (t.charging > 0) ui.add(body, ui.note("接电亮屏 " + time(t.charging) + "，只计时长。"), 4);
+            if (report.longGaps > 0) ui.add(body, ui.note(gapNote(report)), 4);
         }
     }
     void render(LinearLayout body, UsageReport report, boolean unavailable) {
         dates(body, report.range);
         Totals t = report.total;
-        hero(body, t);
+        hero(body, report);
         boolean allowed = UsageCapture.allowed(app), recording = RecorderService.running();
         boolean showStart = !recording && report.range.last.equals(LocalDate.now());
         if (showStart || !allowed || unavailable || t.covered == 0) {
@@ -142,8 +142,8 @@ final class UsagePage {
             } else if (unavailable) ui.add(box, ui.note("系统暂时未提供应用切换记录，无法识别的时间不分给任何应用。"), 6);
         }
         if (!report.apps.isEmpty()) {
-            ui.add(body, ui.text("应用用电排行", 18, INK, true), 20);
-            ui.add(body, ui.note("按前台时长分摊整机掉电，含屏幕和后台耗电。占比以所选时段的累计掉电为基数。"), 6);
+            ui.add(body, ui.text("前台期间掉电排行", 18, ui.ink, true), 20);
+            ui.add(body, ui.note("按前台时长分摊整机掉电，包含屏幕和后台消耗，不代表应用独立耗电。"), 6);
             LinearLayout box = ui.card(body, 12);
             ui.pad(box, 16, 4);
             for (int i = 0; i < Math.min(limit, report.apps.size()); ++i) {
@@ -161,8 +161,9 @@ final class UsagePage {
             ui.add(body, ui.note("未识别的亮屏时间 " + time(t.unlocked - report.identified) + "，掉电 "
                     + pct(Math.max(0, t.litDrop - report.attributed)) + "。"), 10);
         }
+        ui.add(body, button("近 7 天与 30 天对比", 15, this::compare), 10);
         if (period != DAY && !report.days.isEmpty()) {
-            ui.add(body, ui.text("每日明细", 18, INK, true), 20);
+            ui.add(body, ui.text("每日明细", 18, ui.ink, true), 20);
             ui.add(body, ui.note("日期  /  解锁亮屏时间  /  累计掉电，点按查看当天。"), 6);
             LinearLayout box = ui.card(body, 12);
             ui.pad(box, 16, 4);
@@ -172,40 +173,77 @@ final class UsagePage {
                 if (!d.equals(report.range.last)) ui.divider(box);
                 LinearLayout row = ui.row();
                 ui.pad(row, 0, 15);
-                ui.weight(row, ui.text(SHORT.format(day), 14, INK, true));
-                ui.weight(row, ui.text(totals == null ? "无记录" : time(totals.unlocked), 13, MUTED, false));
-                row.addView(ui.text((totals == null ? "—" : pct(totals.drop)) + "  ›", 14, GREEN, true));
+                ui.weight(row, ui.text(SHORT.format(day), 14, ui.ink, true));
+                ui.weight(row, ui.text(totals == null ? "无记录" : time(totals.unlocked), 13, ui.muted, false));
+                row.addView(ui.text((totals == null ? "—" : pct(totals.drop)) + "  ›", 14, ui.green, true));
                 ui.action(row, 0, 12, () -> select(day, DAY));
                 ui.add(box, row, 0);
             }
         }
-        ui.add(body, ui.note("按本地自然日统计。接电只计时长，记录中断或间隔超过 15 分钟的部分不计入。"), 14);
+        ui.add(body, ui.note("覆盖率 = 有效记录时长 ÷ 所选时段已过去的时间。停录和超过 15 分钟的间隔不计入有效记录。接电只计时长。"), 8);
         ui.add(body, button("如何判断电池日记自身耗电？", 14, this::validation), 6);
+    }
+    private void compare() {
+        LinearLayout box = ui.column();
+        ui.pad(box, 20, 10);
+        ScrollView scroll = new ScrollView(app);
+        scroll.addView(box);
+        ui.add(box, ui.note("正在汇总记录…"), 0);
+        AlertDialog dialog = new AlertDialog.Builder(app).setTitle("近期用电对比")
+                .setView(scroll).setPositiveButton("关闭", null).show();
+        Journal.get(app).compare(comparison -> {
+            if (!dialog.isShowing() || app.isFinishing() || app.isDestroyed()) return;
+            box.removeAllViews();
+            if (comparison == null) {
+                ui.add(box, ui.note("无法读取用电记录，请检查剩余存储空间。"), 0);
+                return;
+            }
+            UsageReport week = comparison.week, month = comparison.month;
+            compareRow(box, "", "近 7 天", "近 30 天");
+            compareRow(box, "有记录天数", week.days.size()+" 天", month.days.size()+" 天");
+            compareRow(box, "记录覆盖率", coverage(week), coverage(month));
+            compareRow(box, "亮屏掉电率", rate(week.total.litRate()), rate(month.total.litRate()));
+            compareRow(box, "息屏掉电率", rate(week.total.offRate()), rate(month.total.offRate()));
+            ui.add(box, ui.note("两个时段都包含今天。掉电率按未接电时的总掉电与对应时长计算，亮屏只算已解锁时段。亮屏不足 10 分钟、息屏不足 1 小时显示“—”。记录较少时请谨慎比较。"), 12);
+        });
+    }
+    private void compareRow(LinearLayout box, String caption, String week, String month) {
+        LinearLayout row = ui.row();
+        ui.pad(row, 0, 10);
+        ui.weight(row, ui.text(caption, 14, ui.muted, false));
+        for (String value : new String[]{week, month}) {
+            TextView cell = ui.text(value, 14, caption.isEmpty() ? ui.green : ui.ink, true);
+            cell.setGravity(Gravity.END);
+            ui.weight(row, cell);
+        }
+        ui.add(box, row, 0);
+        ui.divider(box);
     }
     private void appRow(LinearLayout box, App item, UsageReport report) {
         LinearLayout row = ui.row();
         ui.pad(row, 0, 14);
-        TextView icon = ui.text(item.label.isEmpty() ? "?" : item.label.substring(0, item.label.offsetByCodePoints(0, 1)), 16, GREEN, true);
+        TextView icon = ui.text(item.label.isEmpty() ? "?" : item.label.substring(0, item.label.offsetByCodePoints(0, 1)), 16, ui.green, true);
         icon.setGravity(Gravity.CENTER);
-        icon.setBackground(ui.shape(MINT, 13));
+        icon.setBackground(ui.shape(ui.mint, 13));
         row.addView(icon, ui.dp(38), ui.dp(38));
         LinearLayout copy = ui.column();
         ui.pad(copy, 10, 0);
-        TextView name = ui.text(item.label, 15, INK, true);
+        TextView name = ui.text(item.label, 15, ui.ink, true);
         name.setMaxLines(1);
         name.setEllipsize(TextUtils.TruncateAt.END);
         ui.add(copy, name, 0);
-        ui.add(copy, ui.text(time(item.used) + "  ·  " + item.groups.size() + " 段", 12, MUTED, false), 4);
+        ui.add(copy, ui.text(time(item.used) + "  ·  " + item.groups.size() + " 段", 12, ui.muted, false), 4);
         ui.weight(row, copy);
         LinearLayout values = ui.column();
         values.setGravity(Gravity.END);
         boolean charging = item.plugged == item.used;
-        ui.add(values, ui.text(charging ? "接电使用" : pct(item.drop), 15, GREEN, true), 0);
-        TextView share = ui.text(charging ? "仅计时长" : "占比 " + pct(item.share(report.total.drop)), 12, MUTED, false);
+        ui.add(values, ui.text(charging ? "接电使用" : "约 " + pct(item.drop), 15, ui.green, true), 0);
+        String ratio = report.total.drop > 0 ? "占总掉电 " + pct(item.share(report.total.drop)) : "暂无掉电";
+        TextView share = ui.text(charging ? "仅计时长" : ratio, 12, ui.muted, false);
         share.setGravity(Gravity.END);
         ui.add(values, share, 4);
         row.addView(values);
-        row.addView(ui.text("  ›", 18, MUTED, false));
+        row.addView(ui.text("  ›", 18, ui.muted, false));
         ui.action(row, 0, 12, () -> detail(item, report));
         ui.add(box, row, 0);
     }
@@ -218,7 +256,7 @@ final class UsagePage {
         ui.pair(box, "前台使用", preciseTime(item.used));
         if (item.plugged > 0) ui.pair(box, "接电使用", time(item.plugged));
         if (item.plugged < item.used) {
-            ui.pair(box, "期间掉电估算", pct(item.drop));
+            ui.pair(box, "期间整机掉电", "约 " + pct(item.drop));
             ui.pair(box, "占累计掉电", pct(item.share(report.total.drop)));
         }
         ui.add(box, ui.note("短暂切出不超过 1 分钟会合并展示，点按可展开。只计算实际前台时间，接电不计掉电。系统电量按整数变化，短时估算误差较大。"), 4);
@@ -230,24 +268,24 @@ final class UsagePage {
         for (int i = end - 1; i >= start; --i) {
             Group g = groups.get(i);
             if (i == groups.size()-1 || !range.day(g.start).equals(range.day(groups.get(i+1).start))) {
-                ui.add(box, ui.text(SHORT.format(range.day(g.start)), 14, GREEN, true), 18);
+                ui.add(box, ui.text(SHORT.format(range.day(g.start)), 14, ui.green, true), 18);
             }
             ui.divider(box);
             LinearLayout header = ui.column();
             ui.pad(header, 0, 12);
             String count = g.parts.size() == 1 ? "" : "  ·  " + g.parts.size() + " 段  ﹀";
-            ui.add(header, ui.text(interval(g, false) + count, 15, INK, true), 0);
+            ui.add(header, ui.text(interval(g, false) + count, 15, ui.ink, true), 0);
             ui.add(header, ui.note(summary(g)), 4);
             ui.add(box, header, 0);
             if (g.parts.size() > 1) {
                 LinearLayout details = ui.column();
-                details.setBackground(ui.shape(MINT, 12));
+                details.setBackground(ui.shape(ui.mint, 12));
                 ui.pad(details, 10, 10);
                 details.setVisibility(View.GONE);
                 ui.add(box, details, 0);
                 ui.action(header, 0, 12, () -> {
                     if (details.getChildCount() == 0) for (Part p : g.parts) {
-                        ui.add(details, ui.text(interval(p, true) + "  ·  " + summary(p), 13, INK, false), 5);
+                        ui.add(details, ui.text(interval(p, true) + "  ·  " + summary(p), 13, ui.ink, false), 5);
                     }
                     details.setVisibility(details.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
                 });
@@ -278,7 +316,8 @@ final class UsagePage {
     }
     void permission() {
         new AlertDialog.Builder(app).setTitle("应用使用情况访问权限")
-                .setMessage("授权后，连续记录期间会从系统读取前台应用名称和切换时间，仅保存在本机约 30 天。不会读取消息、屏幕内容或网络流量。\n\n在系统设置中选择“电池日记”即可授权或撤销。撤销不会清除已有日记。")
+                .setMessage("授权后，连续记录期间会从系统读取前台应用名称和切换时间，仅保存在本机约 30 天。不会读取消息、屏幕内容或网络流量。\n\n在系统设置中选择“"
+                        + app.getString(R.string.app_name) + "”即可授权或撤销。撤销不会清除已有日记。")
                 .setNegativeButton("取消", null).setPositiveButton("去设置", (d, i) -> {
                     try { app.startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)); }
                     catch (ActivityNotFoundException | SecurityException e) { unavailable(); }
@@ -286,7 +325,7 @@ final class UsagePage {
     }
     void validation() {
         new AlertDialog.Builder(app).setTitle("验证电池日记自身耗电")
-                .setMessage("在系统电池用量中查看“电池日记”的后台耗电。应用排行显示的是前台期间整机掉电，不能代替这个数值。\n\n对照方法：选两晚相同的 8 小时，保持起始电量、网络、亮度和后台应用接近，不充电。第一晚停录，第二晚开启记录，比较两晚掉电的差值。重复几组，避免把信号或系统任务波动当成本应用耗电。")
+                .setMessage("在系统电池用量中查看“" + app.getString(R.string.app_name) + "”的后台耗电。应用排行显示的是前台期间整机掉电，不能代替这个数值。\n\n选两晚相同的 8 小时，保持起始电量、网络和后台应用接近，不充电。第一晚停录，第二晚开启记录。分别记下睡前和起床时的系统电量，再比较两晚掉电。检查开录当晚服务是否仍在运行，重复几组再判断。")
                 .setNegativeButton("关闭", null).setPositiveButton("系统电池用量", (d, i) -> {
                     try { app.startActivity(new Intent(Intent.ACTION_POWER_USAGE_SUMMARY)); }
                     catch (ActivityNotFoundException | SecurityException e) {

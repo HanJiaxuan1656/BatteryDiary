@@ -20,11 +20,21 @@ import static android.view.ViewGroup.LayoutParams.*;
 
 /** Shared spacing, typography, and native controls. All layout sizes here are in dp. */
 final class Ui {
-    static final int INK = 0xff132f2b, PINE = 0xff103e37, GREEN = 0xff08785c,
-            MUTED = 0xff627570, MINT = 0xffe0f4e9, LIME = 0xffc6f685, PAPER = 0xfff3f6f4,
-            WHITE = 0xffffffff, LINE = 0xffe7eeea, RED = 0xffb04427;
+    // The hero stays dark in either theme; other colors follow this Activity's resources.
+    static final int PINE = 0xff103e37, LIME = 0xffc6f685, WHITE = 0xffffffff;
+    final int ink, green, muted, mint, paper, surface, line, danger;
     final Context context;
-    Ui(Context context) { this.context = context; }
+    Ui(Context context) {
+        this.context = context;
+        ink = context.getColor(R.color.ink);
+        green = context.getColor(R.color.green);
+        muted = context.getColor(R.color.muted);
+        mint = context.getColor(R.color.mint);
+        paper = context.getColor(R.color.paper);
+        surface = context.getColor(R.color.surface);
+        line = context.getColor(R.color.line);
+        danger = context.getColor(R.color.danger);
+    }
     int dp(float value) { return Math.round(value * context.getResources().getDisplayMetrics().density); }
     void pad(View v, int h, int vertical) { v.setPadding(dp(h), dp(vertical), dp(h), dp(vertical)); }
     LinearLayout column() {
@@ -44,7 +54,7 @@ final class Ui {
         return d;
     }
     void action(View v, int color, int radius, Runnable click) {
-        v.setBackground(new RippleDrawable(ColorStateList.valueOf(0x22087a5c),
+        v.setBackground(new RippleDrawable(ColorStateList.valueOf((green & 0xffffff) | 0x22000000),
                 shape(color, radius), shape(WHITE, radius)));
         v.setFocusable(true);
         v.setOnClickListener(ignored -> click.run());
@@ -59,7 +69,7 @@ final class Ui {
         return t;
     }
     TextView note(String label) {
-        TextView t = text(label, 13, MUTED, false);
+        TextView t = text(label, 13, muted, false);
         t.setLineSpacing(dp(3), 1);
         return t;
     }
@@ -88,20 +98,23 @@ final class Ui {
     LinearLayout card(LinearLayout parent, int gap) {
         LinearLayout box = column();
         pad(box, 18, 18);
-        box.setBackground(shape(WHITE, 22));
+        box.setBackground(shape(surface, 22));
         add(parent, box, gap);
         return box;
     }
-    void divider(LinearLayout parent) {
-        View line = new View(context);
-        line.setBackgroundColor(LINE);
-        parent.addView(line, MATCH_PARENT, Math.max(1, dp(.7f)));
+    void divider(LinearLayout parent) { divider(parent, 0); }
+    void divider(LinearLayout parent, int gap) {
+        View divider = new View(context);
+        divider.setBackgroundColor(line);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH_PARENT, Math.max(1, dp(.7f)));
+        params.topMargin = dp(gap);
+        parent.addView(divider, params);
     }
     TextView pair(LinearLayout card, String title, String value) {
         LinearLayout r = row();
         pad(r, 0, 12);
-        weight(r, text(title, 14, MUTED, false));
-        TextView t = text(value, 15, INK, true);
+        weight(r, text(title, 14, muted, false));
+        TextView t = text(value, 15, ink, true);
         t.setGravity(Gravity.END);
         weight(r, t);
         add(card, r, 0);
@@ -110,10 +123,10 @@ final class Ui {
     TextView metric(LinearLayout row, String caption) {
         LinearLayout box = column();
         box.setGravity(Gravity.CENTER_HORIZONTAL);
-        TextView value = number(21, INK);
+        TextView value = number(21, ink);
         value.setGravity(Gravity.CENTER);
         box.addView(value, MATCH_PARENT, dp(32));
-        TextView label = text(caption, 12, MUTED, false);
+        TextView label = text(caption, 12, muted, false);
         label.setGravity(Gravity.CENTER);
         box.addView(label);
         weight(row, box);
@@ -121,16 +134,16 @@ final class Ui {
     }
     LinearLayout segment(String[] names, int selection, IntConsumer onSelect) {
         LinearLayout group = row();
-        group.setBackground(shape(0xffe6ede9, 15));
+        group.setBackground(shape(context.getColor(R.color.segment), 15));
         pad(group, 4, 4);
         for (int i = 0; i < names.length; ++i) {
             final int index = i;
             boolean selected = selection == i;
-            TextView item = text(names[i], 14, selected ? GREEN : MUTED, selected);
+            TextView item = text(names[i], 14, selected ? green : muted, selected);
             item.setGravity(Gravity.CENTER);
             item.setMinHeight(dp(38));
             item.setSelected(selected);
-            action(item, selected ? WHITE : 0, 12, () -> onSelect.accept(index));
+            action(item, selected ? surface : 0, 12, () -> onSelect.accept(index));
             weight(group, item);
         }
         return group;
@@ -140,6 +153,27 @@ final class Ui {
     }
     static String decimal(double value, int digits, String suffix) {
         return Double.isFinite(value) ? String.format(Locale.ROOT, "%." + digits + "f", value) + suffix : "—";
+    }
+    static String time(long ms) {
+        if (ms == 0) return "0 分钟";
+        if (ms < Analysis.MINUTE) return ms < 1000 ? "不足 1 秒" : ms / 1000 + " 秒";
+        return duration(ms);
+    }
+    static String pct(double value) {
+        return value > 0 && value < .05 ? "<0.1%" : decimal(value, 1, "%");
+    }
+    static String coverage(UsageReport report) {
+        double value = report.coverage();
+        return value < 100 && value >= 99.95 ? ">99.9%" : pct(value);
+    }
+    static String gapNote(UsageReport report) {
+        int drop = report.gapNetDrop;
+        String change = drop == 0 ? "电量净变化为零"
+                : (drop > 0 ? "净降 " : "净升 ") + Math.abs(drop) + " 个百分点";
+        return report.longGaps + " 段采样间隔超过 15 分钟，首尾合计" + change + "，未计入掉电。";
+    }
+    static String rate(double value) {
+        return Double.isFinite(value) ? pct(value) + "/h" : "—";
     }
     static String duration(long ms) {
         long minutes = ms / Analysis.MINUTE;

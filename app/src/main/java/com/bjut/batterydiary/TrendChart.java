@@ -14,7 +14,7 @@ import static com.bjut.batterydiary.Ui.*;
 @android.annotation.SuppressLint("ViewConstructor") // Never inflated from XML; requires a data snapshot.
 final class TrendChart extends View {
     enum Metric {
-        LEVEL("电量", "%", 0, GREEN), TEMPERATURE("温度", "°C", 1, 0xffbc601f), POWER("功率", "W", 2, 0xff406daa);
+        LEVEL("电量", "%", 0, R.color.green), TEMPERATURE("温度", "°C", 1, R.color.heat), POWER("功率", "W", 2, R.color.blue);
         final String name, unit;
         final int decimals, color;
         Metric(String name, String unit, int decimals, int color) {
@@ -31,6 +31,7 @@ final class TrendChart extends View {
     private final Path line = new Path();
     private final List<Sample> points;
     private final Metric metric;
+    private final int plotColor, muted, grid, surface;
     private final long start, end;
     private final float d;
     private final boolean interactive;
@@ -43,6 +44,10 @@ final class TrendChart extends View {
         super(c);
         d = getResources().getDisplayMetrics().density;
         this.metric = metric;
+        plotColor = c.getColor(metric.color);
+        muted = c.getColor(R.color.muted);
+        grid = c.getColor(R.color.line);
+        surface = c.getColor(R.color.surface);
         // Keep new installations readable instead of squeezing several minutes into a pixel.
         long earliest = end, latest = start;
         this.points = data;
@@ -84,24 +89,24 @@ final class TrendChart extends View {
     @Override protected void onDraw(Canvas c) {
         if (count == 0) {
             label(c, points.isEmpty() ? "此时段没有记录" : "设备未提供这项数据",
-                    getWidth()/2f, getHeight()/2f, Paint.Align.CENTER, MUTED);
+                    getWidth()/2f, getHeight()/2f, Paint.Align.CENTER, muted);
             return;
         }
         for (int i = 0; i <= 2; ++i) {
             float value = low + (high - low) * i / 2;
             float py = y(value);
-            ink.setColor(LINE); ink.setStrokeWidth(d);
+            ink.setColor(grid); ink.setStrokeWidth(d);
             c.drawLine(left(), py, right(), py, ink);
-            label(c, decimal(value, value % 1 == 0 ? 0 : 1, metric.unit), left()-6*d, py+4*d, Paint.Align.RIGHT, MUTED);
+            label(c, decimal(value, value % 1 == 0 ? 0 : 1, metric.unit), left()-6*d, py+4*d, Paint.Align.RIGHT, muted);
         }
         String pattern = end - start >= Analysis.DAY ? "M/d HH:mm" : "HH:mm";
         float base = getHeight() - 4*d;
-        label(c, date(start, pattern), left(), base, Paint.Align.LEFT, MUTED);
-        label(c, date((start+end)/2, pattern), (left()+right())/2, base, Paint.Align.CENTER, MUTED);
-        label(c, date(end, pattern), right(), base, Paint.Align.RIGHT, MUTED);
+        label(c, date(start, pattern), left(), base, Paint.Align.LEFT, muted);
+        label(c, date((start+end)/2, pattern), (left()+right())/2, base, Paint.Align.CENTER, muted);
+        label(c, date(end, pattern), right(), base, Paint.Align.RIGHT, muted);
         ink.setStyle(Paint.Style.STROKE);
         ink.setStrokeWidth(2.4f*d); ink.setStrokeCap(Paint.Cap.ROUND); ink.setStrokeJoin(Paint.Join.ROUND);
-        ink.setColor(metric.color);
+        ink.setColor(plotColor);
         line.rewind();
         Sample prev = null, latest = null;
         for (Sample s : points) {
@@ -117,14 +122,14 @@ final class TrendChart extends View {
         if (focus == null) return;
         float px = x(focus), py = y(metric.read(focus));
         if (interactive) {
-            ink.setStrokeWidth(d); ink.setColor(0x33627570);
+            ink.setStrokeWidth(d); ink.setColor(muted); ink.setAlpha(100);
             if (selected != null) c.drawLine(px, top(), px, bottom(), ink);
             label(c, date(focus.time, "M/d HH:mm") + "    " + metric.format(metric.read(focus)),
-                    right(), 14*d, Paint.Align.RIGHT, metric.color);
+                    right(), 14*d, Paint.Align.RIGHT, plotColor);
         }
         ink.setStyle(Paint.Style.FILL);
-        ink.setColor(WHITE); c.drawCircle(px, py, 5*d, ink);
-        ink.setColor(metric.color); c.drawCircle(px, py, 3.5f*d, ink);
+        ink.setColor(surface); c.drawCircle(px, py, 5*d, ink);
+        ink.setColor(plotColor); c.drawCircle(px, py, 3.5f*d, ink);
     }
 
     @Override public boolean onTouchEvent(MotionEvent e) {

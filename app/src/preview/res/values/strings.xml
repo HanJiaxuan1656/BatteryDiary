@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">电池日记·体验版</string>
+    <bool name="updates_enabled">false</bool>
+</resources>

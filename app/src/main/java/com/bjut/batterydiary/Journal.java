@@ -8,12 +8,14 @@ import android.database.sqlite.SQLiteOpenHelper;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /** Single FIFO for reads and writes; record callbacks always run on the main thread. */
 final class Journal extends SQLiteOpenHelper {
@@ -120,12 +122,42 @@ final class Journal extends SQLiteOpenHelper {
         return rows;
     }
     void load(long since, Consumer<List<Sample>> callback) {
+        query(since, System.currentTimeMillis(), Function.identity(), callback);
+    }
+    private <T> void query(long from, long to, Function<List<Sample>, T> analyze, Consumer<T> callback) {
         io.execute(() -> {
             try {
-                List<Sample> rows = readings(open(), since, System.currentTimeMillis());
-                main.post(() -> callback.accept(rows));
+                T result = analyze.apply(readings(open(), from, to));
+                main.post(() -> callback.accept(result));
             } catch (SQLiteException e) { main.post(() -> callback.accept(null)); }
         });
+    }
+    static final class Overview {
+        final List<Sample> recent;
+        final UsageReport today, night;
+        Overview(List<Sample> rows, UsageReport.Range day, long window) {
+            today = UsageReport.summary(day, rows);
+            night = UsageReport.summary(day.lastNight(), rows);
+            recent = new ArrayList<>();
+            for (Sample s : rows) if (s.time >= day.to - window) recent.add(s);
+        }
+    }
+    // Summaries need neither foreground app access nor an extra usage-event flush.
+    void overview(long window, Consumer<Overview> callback) {
+        UsageReport.Range day = new UsageReport.Range(null, UsageReport.DAY, System.currentTimeMillis(), ZoneId.systemDefault());
+        long from = Math.min(day.to - window, day.lastNight().from - Analysis.MAX_GAP);
+        query(from, day.to, rows -> new Overview(rows, day, window), callback);
+    }
+    static final class Comparison {
+        final UsageReport week, month;
+        Comparison(List<Sample> rows, UsageReport.Range today) {
+            week = UsageReport.summary(today.recentDays(7), rows);
+            month = UsageReport.summary(today.recentDays(30), rows);
+        }
+    }
+    void compare(Consumer<Comparison> callback) {
+        UsageReport.Range today = new UsageReport.Range(null, UsageReport.DAY, System.currentTimeMillis(), ZoneId.systemDefault());
+        query(today.recentDays(30).from - Analysis.MAX_GAP, today.to, rows -> new Comparison(rows, today), callback);
     }
     void usage(UsageReport.Range range, BiConsumer<UsageReport, Boolean> callback) {
         io.execute(() -> {

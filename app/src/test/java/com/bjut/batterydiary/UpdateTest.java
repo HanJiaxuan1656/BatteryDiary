@@ -146,6 +146,10 @@ public class UpdateTest {
         try (ActivityController<MainActivity> activity = Robolectric.buildActivity(MainActivity.class).setup()) {
             drain();
             AlertDialog prompt = ShadowAlertDialog.getLatestAlertDialog();
+            if (MainActivity.PREVIEW) {
+                assertNull(prompt);
+                return;
+            }
             assertTrue(prompt.isShowing());
             assertEquals("发现新版 1.2.3", shadowOf(prompt).getTitle().toString());
             prompt.getButton(AlertDialog.BUTTON_NEUTRAL).performClick();

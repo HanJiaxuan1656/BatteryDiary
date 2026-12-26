@@ -99,12 +99,12 @@ final class Analysis {
         return Double.isFinite(rate) ? Math.round(live.level * HOUR / rate) : -1;
     }
 
-    /** Once per plug-in. Keep the latch even if charge subsequently falls below 80%. */
+    /** Once per plug-in, even if the level drops or the user edits the target. */
     static final class Alert {
         private boolean sent;
-        boolean update(Sample s, boolean enabled) {
+        boolean update(Sample s, boolean enabled, int target) {
             if (!s.plugged()) sent = false;
-            if (!enabled || sent || !s.plugged() || s.level < 80) return false;
+            if (!enabled || sent || !s.plugged() || s.level < target) return false;
             sent = true;
             return true;
         }
