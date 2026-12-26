@@ -1,0 +1,135 @@
+package com.bjut.batterydiary;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.widget.Toast;
+
+/** An opt-in foreground service. No boot receiver, wake lock, polling alarm or remote endpoint. */
+public final class RecorderService extends Service {
+    private static final String CHANNEL = "recording", REMINDER = "charge80";
+    private static final String STOP = "com.bjut.batterydiary.STOP";
+    private static final int ONGOING = 1, ALERT = 2;
+    static final String ALERT_KEY = "alert80", DESIGN_KEY = "design";
+    private static RecorderService active;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Analysis.Alert latch = new Analysis.Alert();
+    private NotificationManager notifications;
+    private Sample last;
+    private String shown;
+
+    static SharedPreferences prefs(Context c) {
+        return c.getSharedPreferences("settings", MODE_PRIVATE);
+    }
+    static boolean running() { return active != null; }
+    static boolean canAlert(Context c) {
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
+        NotificationChannel ch = nm.getNotificationChannel(REMINDER);
+        return nm.areNotificationsEnabled() && (ch == null || ch.getImportance() > NotificationManager.IMPORTANCE_NONE);
+    }
+    static void alertChanged() {
+        if (active != null) {
+            active.notifications.cancel(ALERT);
+            active.check(Battery.read(active, active.last == null));
+        }
+    }
+
+    private final BroadcastReceiver changes = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent intent) {
+            check(Battery.from(c, intent, last == null));
+        }
+    };
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            check(Battery.read(RecorderService.this, last == null));
+            handler.postDelayed(this, Analysis.MINUTE);
+        }
+    };
+
+    @Override public int onStartCommand(Intent intent, int flags, int id) {
+        if (intent == null || STOP.equals(intent.getAction())) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (active == this) return START_NOT_STICKY;
+        notifications = getSystemService(NotificationManager.class);
+        notifications.createNotificationChannel(new NotificationChannel(CHANNEL,
+                "连续记录", NotificationManager.IMPORTANCE_LOW));
+        notifications.createNotificationChannel(new NotificationChannel(REMINDER,
+                "充电到 80% 提醒", NotificationManager.IMPORTANCE_HIGH));
+        try {
+            startForeground(ONGOING, ongoing("正在读取电池信息"));
+        } catch (RuntimeException e) {
+            Toast.makeText(this, "系统未允许启动连续记录", Toast.LENGTH_LONG).show();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        active = this;
+        registerReceiver(changes, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        tick.run();
+        notifyView();
+        return START_NOT_STICKY;
+    }
+
+    private PendingIntent openApp() {
+        Intent launch = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_IMMUTABLE);
+    }
+    private Notification ongoing(String state) {
+        PendingIntent stop = PendingIntent.getService(this, 1,
+                new Intent(this, RecorderService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Builder(this, CHANNEL)
+                .setSmallIcon(R.drawable.ic_status).setContentTitle("电池日记 · 记录中")
+                .setContentText(state).setContentIntent(openApp()).setOngoing(true)
+                .setOnlyAlertOnce(true).setShowWhen(false)
+                .addAction(new Notification.Action.Builder(null, "停止记录", stop).build()).build();
+    }
+
+    private void check(Battery battery) {
+        if (battery == null) return;
+        Sample s = battery.value;
+        if (Analysis.shouldRecord(last, s)) {
+            if (!s.plugged() && last != null && last.plugged()) notifications.cancel(ALERT);
+            Journal.get(this).add(s);
+            last = s;
+        }
+        String label = s.level + "%  ·  " + battery.state();
+        if (!label.equals(shown)) {
+            notifications.notify(ONGOING, ongoing(label));
+            shown = label;
+        }
+        if (latch.update(s, prefs(this).getBoolean(ALERT_KEY, false) && canAlert(this))) {
+            notifications.notify(ALERT, new Notification.Builder(this, REMINDER)
+                    .setSmallIcon(R.drawable.ic_status).setContentTitle("电量已达到 80%")
+                    .setContentText("当前电量 " + s.level + "%，可以按需断开电源。")
+                    .setContentIntent(openApp()).setAutoCancel(true).build());
+        }
+    }
+
+    private void notifyView() {
+        Runnable listener = Journal.get(this).listener;
+        if (listener != null) listener.run();
+    }
+    @Override public void onDestroy() {
+        if (active == this) {
+            active = null;
+            unregisterReceiver(changes);
+            handler.removeCallbacks(tick);
+            notifications.cancel(ALERT);
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        }
+        notifyView();
+        super.onDestroy();
+    }
+    @Override public IBinder onBind(Intent intent) { return null; }
+}

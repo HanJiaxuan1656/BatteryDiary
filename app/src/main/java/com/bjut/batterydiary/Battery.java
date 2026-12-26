@@ -1,0 +1,88 @@
+package com.bjut.batterydiary;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.os.BatteryManager;
+import android.os.Build;
+
+import static android.os.BatteryManager.*;
+
+/** Reads the sticky broadcast and public framework properties. No private device files. */
+final class Battery {
+    final Sample value;
+    final int status, cycles, health;
+    final String technology;
+
+    static Battery read(Context context, boolean boundary) {
+        Intent i = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        return from(context, i, boundary);
+    }
+
+    static Battery from(Context context, Intent i, boolean boundary) {
+        if (i == null || !i.getBooleanExtra(EXTRA_PRESENT, true)) return null;
+        int raw = i.getIntExtra(EXTRA_LEVEL, -1), scale = i.getIntExtra(EXTRA_SCALE, 0);
+        int source = i.getIntExtra(EXTRA_PLUGGED, -1);
+        if (scale <= 0 || raw < 0 || raw > scale || source < 0) return null;
+        BatteryManager bm = context.getSystemService(BatteryManager.class);
+        int current = property(bm, BATTERY_PROPERTY_CURRENT_NOW);
+        int charge = property(bm, BATTERY_PROPERTY_CHARGE_COUNTER);
+        int temperature = i.getIntExtra(EXTRA_TEMPERATURE, Sample.NA);
+        int mv = i.getIntExtra(EXTRA_VOLTAGE, Sample.NA);
+        Sample s = new Sample(System.currentTimeMillis(), Math.round(raw * 100f / scale), source,
+                temperature >= -500 && temperature <= 1200 ? temperature : Sample.NA,
+                mv > 0 && mv <= 20000 ? mv : Sample.NA,
+                Math.abs((long) current) <= 30_000_000 ? current : Sample.NA,
+                charge > 0 && charge <= 30_000_000 ? charge : Sample.NA, boundary);
+        return new Battery(s, i);
+    }
+
+    private static int property(BatteryManager manager, int key) {
+        if (manager == null) return Sample.NA;
+        try {
+            long n = manager.getLongProperty(key);
+            return n > Integer.MAX_VALUE || n < Integer.MIN_VALUE ? Sample.NA : (int) n;
+        } catch (RuntimeException unsupported) {
+            return Sample.NA;
+        }
+    }
+
+    private Battery(Sample s, Intent i) {
+        value = s;
+        health = i.getIntExtra(EXTRA_HEALTH, BATTERY_HEALTH_UNKNOWN);
+        status = i.getIntExtra(EXTRA_STATUS, BATTERY_STATUS_UNKNOWN);
+        cycles = Build.VERSION.SDK_INT >= 34 ? i.getIntExtra(EXTRA_CYCLE_COUNT, -1) : -1;
+        technology = i.getStringExtra(EXTRA_TECHNOLOGY);
+    }
+
+    String state() {
+        if (!value.plugged()) return "放电中";
+        if (status == BATTERY_STATUS_FULL) return "已充满";
+        if (status == BATTERY_STATUS_CHARGING) return "充电中";
+        if (status == BATTERY_STATUS_NOT_CHARGING) return "已接电 · 暂停充电";
+        return "已接电";
+    }
+
+    static String sourceName(int source) {
+        switch (source) {
+            case BATTERY_PLUGGED_AC: return "交流电源";
+            case BATTERY_PLUGGED_USB: return "USB";
+            case BATTERY_PLUGGED_WIRELESS: return "无线充电";
+            case BATTERY_PLUGGED_DOCK: return "底座";
+            case 0: return "未接电";
+            default: return "外部电源";
+        }
+    }
+
+    String healthName() {
+        switch (health) {
+            case BATTERY_HEALTH_GOOD: return "良好";
+            case BATTERY_HEALTH_OVERHEAT: return "过热";
+            case BATTERY_HEALTH_DEAD: return "失效";
+            case BATTERY_HEALTH_OVER_VOLTAGE: return "电压过高";
+            case BATTERY_HEALTH_UNSPECIFIED_FAILURE: return "异常";
+            case BATTERY_HEALTH_COLD: return "过冷";
+            default: return "未提供";
+        }
+    }
+}

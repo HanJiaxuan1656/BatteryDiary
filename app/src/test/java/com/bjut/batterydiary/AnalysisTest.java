@@ -1,0 +1,100 @@
+package com.bjut.batterydiary;
+
+import org.junit.Test;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+import static com.bjut.batterydiary.Analysis.*;
+import static org.junit.Assert.*;
+
+public class AnalysisTest {
+    private Sample point(int minute, int level, int plug, int counter) {
+        return new Sample(minute * MINUTE, level, plug, 325, 4100, -1000000, counter, false);
+    }
+    private Session charge(int start, int end, int minutes, int delta) {
+        return new Session(Arrays.asList(point(0, start, 1, 1000000),
+                point(minutes, end, 1, 1000000 + delta)), false);
+    }
+    @Test public void sensorUnitsAndMissingValues() {
+        Sample s = point(0, 66, 0, 2000000);
+        assertEquals(4.1, s.watts(), .00001);
+        assertEquals(32.5, s.celsius(), .00001);
+        Sample missing = new Sample(0, 1, 0, Sample.NA, 4000, Sample.NA, Sample.NA, true);
+        assertTrue(Double.isNaN(missing.watts()));
+        assertTrue(Double.isNaN(missing.celsius()));
+    }
+    @Test public void samplesDeduplicateButKeepTransitions() {
+        Sample last = point(10, 40, 1, 2000000);
+        assertTrue(shouldRecord(null, last));
+        assertFalse(shouldRecord(last, last));
+        assertTrue(shouldRecord(last, point(10, 41, 1, 2050000)));
+        assertTrue(shouldRecord(last, point(10, 40, 0, 2000000)));
+        assertTrue(shouldRecord(last, point(11, 40, 1, 2000000)));
+    }
+    @Test public void restartSleepClockReversalAndUnplugBreakHistory() {
+        List<Sample> input = Arrays.asList(point(0, 15, 1, 0), point(1, 16, 2, 0),
+                point(2, 16, 0, 0), point(18, 15, 0, 0),
+                new Sample(19*MINUTE, 15, 0, 0, 0, 0, 0, true), point(17, 15, 0, 0));
+        List<Session> list = sessions(input, true, 18 * MINUTE);
+        assertEquals(5, list.size());
+        assertTrue(list.get(0).running);
+        assertFalse(list.get(1).running);
+        assertEquals(2, list.get(4).samples.size());
+        assertFalse(sessions(input, true, 50 * MINUTE).get(0).running);
+        assertTrue(sessions(Collections.emptyList(), false, 0).isEmpty());
+    }
+    @Test public void validCapacityUsesChargeDeltaAndPercentagePoints() {
+        assertEquals(5000, charge(10, 30, 10, 1000000).fullCapacity(), .01);
+        assertEquals(4300, charge(40, 70, 12, 1290000).fullCapacity(), .01);
+    }
+    @Test public void rejectShortOutlierMissingAndActiveSessions() {
+        for (Session s : Arrays.asList(charge(20, 39, 10, 900000), charge(20, 50, 4, 1500000),
+                charge(20, 50, 10, -50000), charge(10, 40, 10, 14000000),
+                new Session(charge(10, 40, 10, 1200000).samples, true),
+                new Session(Arrays.asList(point(0, 10, 1, Sample.NA), point(10, 40, 1, 2000000)), false))) {
+            assertTrue(Double.isNaN(s.fullCapacity()));
+        }
+    }
+    @Test public void capacityWaitsForThreeThenUsesMedianAndDesign() {
+        List<Session> data = new ArrayList<>();
+        data.add(charge(10, 30, 10, 980000));
+        data.add(charge(10, 30, 10, 950000));
+        assertTrue(Double.isNaN(new Capacity(data).mah));
+        data.add(charge(10, 30, 10, 1500000));
+        Capacity c = new Capacity(data);
+        assertEquals(4900, c.mah, .01);
+        assertTrue(Double.isNaN(c.percent(0)));
+        assertEquals(98, c.percent(5000), .01);
+        data.add(charge(10, 30, 10, 960000));
+        assertEquals(4850, new Capacity(data).mah, .01);
+    }
+    @Test public void capacityLimitsWindowToTenMostRecentValidCharges() {
+        List<Session> data = new ArrayList<>();
+        for (int i = 0; i < 18; i++) data.add(charge(10, 30, 12, 800000 + i*10000));
+        Capacity c = new Capacity(data);
+        assertEquals(10, c.count);
+        assertEquals(4225, c.mah, .01);
+    }
+    @Test public void predictsOnlyWithMeaningfulRecentDischarge() {
+        Sample a = point(0, 90, 0, 0), b = point(12, 87, 0, 0);
+        Session s = new Session(Arrays.asList(a, b), true);
+        assertEquals(15, s.dischargeRate(), 0);
+        assertEquals(348*MINUTE, remainingTime(s, b));
+        assertEquals(-1, remainingTime(new Session(s.samples, false), b));
+        assertEquals(-1, remainingTime(s, point(13, 87, 1, 0)));
+        assertEquals(-1, remainingTime(new Session(Arrays.asList(a, point(15,89,0,0)), true), b));
+        assertEquals(-1, remainingTime(new Session(Arrays.asList(a, point(9,87,0,0)), true), b));
+    }
+    @Test public void chargingAlertDoesNotRepeatUntilUnplugged() {
+        Alert alert = new Alert();
+        assertFalse(alert.update(point(0, 79, 1, 0), true));
+        assertFalse(alert.update(point(1, 81, 1, 0), false));
+        assertTrue(alert.update(point(2, 81, 1, 0), true));
+        assertFalse(alert.update(point(3, 79, 1, 0), true));
+        assertFalse(alert.update(point(4, 80, 1, 0), true));
+        assertFalse(alert.update(point(5, 80, 0, 0), true));
+        assertTrue(alert.update(point(6, 80, 1, 0), true));
+    }
+}

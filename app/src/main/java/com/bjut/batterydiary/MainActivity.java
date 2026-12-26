@@ -1,0 +1,324 @@
+package com.bjut.batterydiary;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.InputFilter;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowInsets;
+import android.widget.EditText;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import static android.view.ViewGroup.LayoutParams.*;
+import static com.bjut.batterydiary.RecorderService.*;
+import static com.bjut.batterydiary.Ui.*;
+
+public final class MainActivity extends Activity {
+    private static final String[] TITLES = {"电池日记", "用电趋势", "充放电日记", "电池健康", "设置"};
+    private static final String[] TABS = {"概览", "趋势", "日记", "健康"};
+    private static final int[] ICONS = {R.drawable.ic_overview, R.drawable.ic_chart,
+            R.drawable.ic_journal, R.drawable.ic_health};
+    static final long[] WINDOWS = {6 * Analysis.HOUR, Analysis.DAY, 7 * Analysis.DAY};
+    private static final int ALERT_REQUEST = 80, TRACK_REQUEST = 81;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable journalChanged = () -> reload(false);
+    private final Runnable liveRefresh = new Runnable() {
+        @Override public void run() {
+            if (pages != null && pages.live != null) pages.live.accept(Battery.read(MainActivity.this, false));
+            handler.postDelayed(this, 5000);
+        }
+    };
+    private Ui ui;
+    private ScrollView scroll;
+    private LinearLayout header, tabs, body;
+    private Journal journal;
+    private SharedPreferences preferences;
+    private Pages pages;
+    private int page, previous, request;
+    int metric, window = 1, filter, limit = 30;
+
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        if (state != null) {
+            page = state.getInt("page"); previous = state.getInt("previous");
+            metric = state.getInt("metric"); window = state.getInt("window"); filter = state.getInt("filter");
+        }
+        ui = new Ui(this);
+        journal = Journal.get(this);
+        preferences = prefs(this);
+        LinearLayout root = ui.column();
+        root.setBackgroundColor(PAPER);
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            root.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets padding = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout());
+                v.setPadding(padding.left, padding.top, padding.right, padding.bottom);
+                return insets;
+            });
+        }
+        header = ui.row();
+        ui.pad(header, 20, 12);
+        ui.add(root, header, 0);
+        scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        body = ui.column();
+        int margin = Math.max(ui.dp(16), (getResources().getDisplayMetrics().widthPixels - ui.dp(580)) / 2);
+        body.setPadding(margin, ui.dp(4), margin, ui.dp(28));
+        scroll.addView(body, MATCH_PARENT, WRAP_CONTENT);
+        root.addView(scroll, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
+        ui.divider(root);
+        tabs = ui.row();
+        tabs.setBackgroundColor(WHITE);
+        ui.pad(tabs, 6, 5);
+        ui.add(root, tabs, 0);
+        setContentView(root);
+        chrome();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putInt("page", page); out.putInt("previous", previous);
+        out.putInt("metric", metric); out.putInt("window", window); out.putInt("filter", filter);
+    }
+    @Override protected void onStart() {
+        super.onStart();
+        journal.listener = journalChanged;
+        reload(false);
+        handler.postDelayed(liveRefresh, 5000);
+    }
+    @Override protected void onStop() {
+        if (journal.listener == journalChanged) journal.listener = null;
+        ++request;
+        handler.removeCallbacks(liveRefresh);
+        super.onStop();
+    }
+    @Override public void onBackPressed() {
+        if (page == 4) navigate(previous);
+        else if (page != 0) navigate(0);
+        else super.onBackPressed();
+    }
+    void navigate(int next) {
+        if (next == 4) previous = page;
+        page = next;
+        chrome();
+        reload(true);
+    }
+
+    private void chrome() {
+        header.removeAllViews();
+        if (page == 4) header.addView(headerButton(R.drawable.ic_back, "返回", () -> navigate(previous)));
+        TextView title = ui.text(TITLES[page], 25, INK, true);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        if (page == 4) title.setPadding(ui.dp(12), 0, 0, 0);
+        ui.weight(header, title);
+        if (page != 4) header.addView(headerButton(R.drawable.ic_settings, "设置", () -> navigate(4)));
+        tabs.removeAllViews();
+        tabs.setVisibility(page == 4 ? View.GONE : View.VISIBLE);
+        for (int i = 0; i < TABS.length; i++) {
+            int index = i, color = page == i ? GREEN : MUTED;
+            LinearLayout item = ui.column();
+            item.setGravity(Gravity.CENTER);
+            ImageView icon = ui.icon(ICONS[i], color, 5);
+            if (i == page) icon.setBackground(ui.shape(MINT, 16));
+            item.addView(icon, ui.dp(54), ui.dp(33));
+            TextView caption = ui.text(TABS[i], 12, color, page == i);
+            caption.setGravity(Gravity.CENTER);
+            item.addView(caption);
+            item.setMinimumHeight(ui.dp(56));
+            item.setSelected(page == i);
+            ui.action(item, Color.TRANSPARENT, 16, () -> navigate(index));
+            ui.weight(tabs, item);
+        }
+    }
+    private View headerButton(int icon, String label, Runnable click) {
+        ImageView button = ui.icon(icon, INK, 12);
+        button.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        button.setContentDescription(label);
+        ui.action(button, WHITE, 24, click);
+        button.setLayoutParams(new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        return button;
+    }
+
+    /** Ignore stale reads after switching tabs or stopping the activity. */
+    void reload(boolean resetScroll) {
+        int key = ++request;
+        if (resetScroll) scroll.scrollTo(0, 0);
+        if (page == 4) {
+            pages = null;
+            body.removeAllViews();
+            settings();
+            return;
+        }
+        long range = page == 0 ? WINDOWS[0] : page == 1 ? WINDOWS[window] : 30 * Analysis.DAY;
+        journal.load(System.currentTimeMillis() - range, data -> {
+            if (key != request) return;
+            body.removeAllViews();
+            pages = null;
+            if (data == null || journal.error) {
+                ui.add(body, ui.text("本地记录读写失败，请检查剩余存储空间。", 14, RED, false), 8);
+                if (data == null) return;
+            }
+            pages = new Pages(this, ui, body, data);
+            switch (page) {
+                case 0: pages.overview(); break;
+                case 1: pages.trends(); break;
+                case 2: pages.diary(); break;
+                case 3: pages.health(); break;
+            }
+            if (pages.live != null) pages.live.accept(Battery.read(this, false));
+        });
+    }
+
+    private void setTracking() {
+        Intent service = new Intent(this, RecorderService.class);
+        if (running()) { stopService(service); return; }
+        try {
+            startForegroundService(service);
+            if (needsPermission()) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, TRACK_REQUEST);
+        } catch (IllegalStateException | SecurityException e) {
+            message("无法启动，请允许应用在后台运行");
+            reload(false);
+        }
+    }
+    private boolean needsPermission() {
+        return Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED;
+    }
+    private void changeAlert() {
+        if (preferences.getBoolean(ALERT_KEY, false)) { saveAlert(false); return; }
+        if (needsPermission() && !preferences.getBoolean("askedForAlert", false)) {
+            preferences.edit().putBoolean("askedForAlert", true).apply();
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, ALERT_REQUEST);
+        } else if (!canAlert(this)) {
+            notificationSettings();
+        } else saveAlert(true);
+    }
+    private void notificationSettings() {
+        startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+    }
+    private void saveAlert(boolean on) {
+        preferences.edit().putBoolean(ALERT_KEY, on).apply();
+        alertChanged();
+        reload(false);
+    }
+    @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
+        super.onRequestPermissionsResult(code, names, results);
+        boolean granted = results.length != 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+        if (code == ALERT_REQUEST && granted && canAlert(this)) saveAlert(true);
+        else {
+            if (!granted) message("未授权通知，仍可记录，但无法发送充电提醒");
+            reload(false);
+        }
+    }
+
+    void controls(LinearLayout parent, int gap) {
+        LinearLayout box = ui.card(parent, gap);
+        ui.pad(box, 16, 3);
+        toggle(box, R.drawable.ic_record, "连续记录", running() ? "记录中 · 约每分钟采样" : "开启后生成趋势与充放电日记",
+                running(), this::setTracking);
+        ui.divider(box);
+        boolean on = preferences.getBoolean(ALERT_KEY, false);
+        boolean blocked = on && !canAlert(this);
+        toggle(box, R.drawable.ic_bell, "充到 80% 提醒", blocked ? "通知已关闭，点此去设置" : "连续记录时生效，不会自动断电",
+                on && !blocked, blocked ? this::notificationSettings : this::changeAlert);
+    }
+    private void toggle(LinearLayout box, int resource, String title, String detail, boolean checked, Runnable click) {
+        LinearLayout row = ui.row();
+        ui.pad(row, 0, 12);
+        ImageView icon = ui.icon(resource, GREEN, 8);
+        icon.setBackground(ui.shape(MINT, 14));
+        row.addView(icon, ui.dp(38), ui.dp(38));
+        LinearLayout copy = ui.column();
+        ui.pad(copy, 10, 0);
+        ui.add(copy, ui.text(title, 15, INK, true), 0);
+        ui.add(copy, ui.text(detail, 12, MUTED, false), 4);
+        ui.weight(row, copy);
+        Switch control = new Switch(this);
+        control.setChecked(checked);
+        control.setOnClickListener(v -> {
+            // A permission dialog or service start may still be pending.
+            control.setChecked(checked);
+            click.run();
+        });
+        control.setFocusable(false);
+        control.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(control);
+        row.setContentDescription(title + (checked ? "，已开启，" : "，已关闭，") + detail);
+        ui.action(row, 0, 12, control::performClick);
+        ui.add(box, row, 0);
+    }
+    private void settings() {
+        controls(body, 0);
+        ui.add(body, ui.note("连续记录会启动前台服务，可从通知栏停止。系统休眠或限制后台运行时可能缺少记录，重启手机后需要重新开启。"), 12);
+        LinearLayout data = ui.card(body, 20);
+        ui.pad(data, 18, 6);
+        actionRow(data, "系统通知设置", INK, this::notificationSettings);
+        ui.divider(data);
+        actionRow(data, "清空电池日记", RED, () -> new AlertDialog.Builder(this)
+                .setTitle("清空所有记录？").setMessage("将停止连续记录，并永久清除趋势、充放电日记和容量估算样本。设置会保留。")
+                .setNegativeButton("取消", null).setPositiveButton("停止并清空", (d, i) -> {
+                    stopService(new Intent(this, RecorderService.class));
+                    journal.clear();
+                    navigate(0);
+                }).show());
+        ui.add(body, ui.note("只在本机保存最近 30 天的电池数据。无需账号，不申请网络权限，不上传数据。"), 12);
+        ui.add(body, ui.text("读数说明", 18, INK, true), 24);
+        ui.add(body, ui.note("功率是电池端净电流绝对值与电压的乘积，不等于充电器输出。不同机型的电流方向和精度可能不同，缺少读数时显示“—”。"), 10);
+        ui.add(body, ui.note("连续放电至少 10 分钟且电量下降至少 2 个百分点后，根据最近最多 3 小时的耗电速度估算续航。两次采样间隔超过 15 分钟时分段。"), 10);
+        ui.add(body, ui.note("电池日记  ·  0.1.0"), 24);
+    }
+    private void actionRow(LinearLayout box, String title, int color, Runnable click) {
+        LinearLayout row = ui.row();
+        ui.pad(row, 0, 14);
+        ui.weight(row, ui.text(title, 15, color, true));
+        row.addView(ui.text("›", 20, MUTED, false));
+        ui.action(row, 0, 10, click);
+        ui.add(box, row, 0);
+    }
+    int design() { return preferences.getInt(DESIGN_KEY, 0); }
+    void askDesign() {
+        EditText input = new EditText(this);
+        input.setHint("例如 5000");
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(5)});
+        if (design() > 0) input.setText(String.valueOf(design()));
+        input.setSelectAllOnFocus(true);
+        LinearLayout box = ui.column();
+        ui.pad(box, 22, 8);
+        ui.add(box, input, 0);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("设计容量（mAh）")
+                .setMessage("请查看手机官方规格中的电池容量，不要填写当前剩余电量。")
+                .setView(box).setPositiveButton("保存", null).setNegativeButton("取消", null)
+                .setNeutralButton("清除", (d, i) -> setDesign(0)).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String value = input.getText().toString().trim();
+            int n = value.matches("[0-9]{1,5}") ? Integer.parseInt(value) : 0;
+            if (n < 500 || n > 30000) { input.setError("请输入 500–30000 mAh"); return; }
+            setDesign(n);
+            dialog.dismiss();
+        });
+    }
+    private void setDesign(int n) {
+        preferences.edit().putInt(DESIGN_KEY, n).apply();
+        reload(false);
+    }
+    private void message(String text) { Toast.makeText(this, text, Toast.LENGTH_LONG).show(); }
+}
