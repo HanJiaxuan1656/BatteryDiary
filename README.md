@@ -2,6 +2,10 @@
 
 一款支持 Android 8.0（API 26）及以上的电池记录工具。电池采样、趋势和健康估算都在本机完成，无需账号、自建服务器或大模型 API。默认不联网，只有检查更新和下载新版时才访问 GitHub。
 
+**[下载 Android 正式版 APK](https://github.com/HanJiaxuan1656/BatteryDiary/releases/latest/download/BatteryDiary.apk)** · [查看版本说明与校验文件](https://github.com/HanJiaxuan1656/BatteryDiary/releases/latest)
+
+如果已安装本地调试版，请先阅读[升级说明](#版本更新)。调试版与正式版签名不同，直接卸载会清空日记。
+
 ![使用模拟电池数据渲染的概览和健康页](docs/preview.png)
 
 上图由 Robolectric 使用测试数据渲染。首次安装时没有历史数据，也没有预设的健康度。
@@ -18,13 +22,15 @@
 
 ## 版本更新
 
-- 在「设置 → 检查更新」手动查询 [GitHub Releases](https://github.com/HanJiaxuan1656/BatteryDiary/releases)，或开启「自动检查更新」（默认关闭）。首次正式发布前，应用会提示暂无可用的正式版更新信息。
+- 在「设置 → 检查更新」手动查询 [GitHub Releases](https://github.com/HanJiaxuan1656/BatteryDiary/releases)，或开启「自动检查更新」（默认关闭）。
 - 开启后，打开应用和系统后台任务会共用约 12 小时的版本缓存。后台检查需要有网络且电量不低，允许通知后每个版本最多通知一次。系统省电策略可能延迟检查，重启手机后需打开一次应用恢复任务。这是定期查询，不是实时推送。
 - 发现新版可看更新说明、稍后再看或跳过该版。手动检查不受跳过设置限制。关闭自动检查会取消后台任务和版本通知，不影响电池记录。
 - **正式版**由用户确认下载。应用核对文件大小、SHA-256、包名、版本、最低系统要求和签名，再交给 Android 确认安装。请在下载时保持应用在前台。安装时系统可能要求允许来自此应用的安装，不会静默安装。
 - **调试版**可以检查更新和查看发布页，但与正式版的签名不同，不能直接覆盖安装。请勿为升级而直接卸载，卸载会删除电池日记。
 
 应用使用联网和网络状态权限检查更新、下载安装包，使用安装权限请求系统安装新版。更新请求只访问固定的 GitHub 发布地址及其资源域名，不携带电池读数或日记。GitHub 会收到正常 HTTPS 请求的来源 IP 等网络信息。
+
+发布证书 SHA-256 指纹：`0dac12d08ec17b92a684eadf7211d5ab144d64bf169c0e555a3707218ceef143`。可用 Android SDK 的 `apksigner verify --print-certs BatteryDiary.apk` 核对。每版 APK 文件的 SHA-256 另见该版本的 `SHA256SUMS.txt`。
 
 ## 读数和估算
 
