@@ -14,6 +14,11 @@ final class Analysis {
         return !b.boundary && b.time > a.time && b.time - a.time <= MAX_GAP;
     }
 
+    static boolean gap(Sample a, Sample b) {
+        return !b.boundary && a.screen != Sample.UNKNOWN && b.screen != Sample.UNKNOWN
+                && b.time - a.time > MAX_GAP;
+    }
+
     static boolean shouldRecord(Sample last, Sample next) {
         return last == null || last.source != next.source || last.level != next.level
                 || last.screen != next.screen

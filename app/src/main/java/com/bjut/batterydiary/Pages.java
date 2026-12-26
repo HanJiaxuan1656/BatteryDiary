@@ -78,7 +78,7 @@ final class Pages {
         TextView volts = ui.metric(metrics, "电压");
         TextView watts = ui.metric(metrics, "净功率");
         app.controls(body, 12);
-        if (today.total.covered > 0 || today.longGaps > 0 || night.total.offBattery > 0 || night.longGaps > 0) {
+        if (today.total.hasData() || today.longGaps > 0 || night.total.offBattery > 0 || night.longGaps > 0) {
             dailySummary(today, night, openToday);
         }
         LinearLayout history = ui.card(body, 12);
@@ -135,14 +135,19 @@ final class Pages {
         ui.add(card, label, 0);
         ui.action(card, ui.surface, 22, openToday);
         UsageReport.Totals t = today.total;
-        if (t.covered > 0) {
+        if (t.hasData()) {
             LinearLayout stats = ui.row();
             ui.metric(stats, "解锁亮屏").setText(time(t.unlocked));
-            ui.metric(stats, "累计掉电").setText(pct(t.drop));
+            ui.metric(stats, "累计掉电").setText(t.covered == 0 ? "—" : pct(t.drop));
             ui.metric(stats, "亮屏掉电率").setText(rate(t.litRate()));
             ui.add(card, stats, 12);
-            ui.add(card, ui.note("今日记录覆盖率 " + coverage(today)), 10);
-        } else ui.add(card, ui.note(today.longGaps > 0 ? gapNote(today) : "今天还没有连续采样。"), 8);
+            ui.add(card, ui.note("今日电池采样覆盖率 " + coverage(today)), 10);
+            if (t.recovered > 0) ui.add(card, ui.note(recoveryNote(t)), 4);
+        } else if (today.longGaps == 0) ui.add(card, ui.note("今天还没有连续采样。"), 8);
+        if (today.longGaps > 0) {
+            ui.add(card, ui.note("今天有 " + today.longGaps + " 段采样中断，共 " + time(today.gapDuration)
+                    + "。点此查看详情。"), 6);
+        }
         if (night.total.offBattery == 0 && night.longGaps == 0) return;
         ui.divider(card, 10);
         String period = date(night.range.from, "HH:mm") + " – " + date(night.range.to, "HH:mm");

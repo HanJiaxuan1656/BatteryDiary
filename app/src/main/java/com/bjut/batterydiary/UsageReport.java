@@ -69,10 +69,19 @@ final class UsageReport {
     static final class Span {
         final long start, end;
         final String pkg;
-        Span(long start, long end, String pkg) { this.start = start; this.end = end; this.pkg = pkg; }
+        final boolean recovered;
+        Span(long start, long end, String pkg) { this(start, end, pkg, false); }
+        Span(long start, long end, String pkg, boolean recovered) {
+            this.start = start; this.end = end; this.pkg = pkg; this.recovered = recovered;
+        }
     }
     static class Totals {
-        long covered, unlocked, charging, discharging, offBattery;
+        long covered, unlocked, charging, discharging, offBattery, recovered;
+        boolean hasData() { return covered > 0 || recovered > 0; }
+        void recover(long ms) {
+            unlocked += ms;
+            recovered += ms;
+        }
         double drop, litDrop, offDrop, lockedDrop;
         void add(Sample a, long ms, double loss) {
             covered += ms;
@@ -96,13 +105,14 @@ final class UsageReport {
     }
     static class Part {
         final long start;
-        long end, used, plugged;
+        long end, used, plugged, recovered;
         double drop;
         Part(long start) { this.start = start; }
-        void add(long from, long to, boolean charging, double loss) {
+        void add(long from, long to, boolean charging, double loss, boolean timeOnly) {
             end = to;
             used += to - from;
             if (charging) plugged += to - from;
+            if (timeOnly) recovered += to - from;
             drop += loss;
         }
     }
@@ -113,14 +123,16 @@ final class UsageReport {
     static final class App {
         final String pkg;
         String label;
-        long used, plugged;
+        long used, plugged, recovered;
         double drop;
         final List<Group> groups = new ArrayList<>();
         App(String pkg) { this.pkg = label = pkg; }
         double share(double total) { return total > 0 ? 100 * drop / total : Double.NaN; }
-        void add(long from, long to, boolean charging, double loss, long midnight, long session) {
+        long measuredDischarge() { return used - plugged - recovered; }
+        void add(long from, long to, boolean charging, double loss, long midnight, long session, boolean timeOnly) {
             Group g = groups.isEmpty() ? null : groups.get(groups.size() - 1);
-            if (g == null || g.start < midnight || g.start < session || from - g.end > Analysis.MINUTE) {
+            if (g == null || g.start < midnight || g.start < session || from - g.end > Analysis.MINUTE
+                    || (g.recovered > 0) != timeOnly) {
                 g = new Group(from);
                 groups.add(g);
             }
@@ -129,10 +141,11 @@ final class UsageReport {
                 p = new Part(from);
                 g.parts.add(p);
             }
-            p.add(from, to, charging, loss);
-            g.add(from, to, charging, loss);
+            p.add(from, to, charging, loss, timeOnly);
+            g.add(from, to, charging, loss, timeOnly);
             used += to - from;
             if (charging) plugged += to - from;
+            if (timeOnly) recovered += to - from;
             drop += loss;
         }
     }
@@ -143,7 +156,8 @@ final class UsageReport {
     final List<App> apps = new ArrayList<>();
     long identified;
     double attributed;
-    int longGaps, gapNetDrop;
+    int longGaps, gapNetDrop, pendingGaps;
+    long gapDuration, lastGapStart, lastGapEnd, lastSample;
 
     double coverage() {
         long elapsed = range.to - range.from;
@@ -177,29 +191,35 @@ final class UsageReport {
     /** Both streams are ordered. Split each sample interval at midnight and foreground transitions. */
     UsageReport(Range range, List<Sample> samples, List<Span> spans) {
         this.range = range;
+        for (int i = samples.size() - 1; i >= 0; i--) {
+            long time = samples.get(i).time;
+            if (time >= range.from && time <= range.to) { lastSample = time; break; }
+        }
         double[] rates = lossRates(samples);
         Map<String, App> byPackage = new LinkedHashMap<>();
-        int cursor = 0;
+        // Independent cursors prevent a normal span crossing a gap from hiding a recovered one.
+        int measuredCursor = 0, recoveredCursor = 0;
         long highWater = range.from, session = range.from;
         LocalDate date = range.first;
         long midnight = range.from, tomorrow = range.midnight(date.plusDays(1));
         for (int i = 1; i < samples.size(); ++i) {
             Sample a = samples.get(i - 1), b = samples.get(i);
-            if (!Analysis.adjacent(a, b) || a.screen == Sample.UNKNOWN) {
-                // Endpoints tell us only net change, not what ran, whether it charged,
-                // or how a gap straddling a date boundary should be divided.
-                if (!b.boundary && a.screen != Sample.UNKNOWN && b.screen != Sample.UNKNOWN
-                        && a.time >= highWater && b.time <= range.to && b.time - a.time > Analysis.MAX_GAP) {
-                    longGaps++;
-                    gapNetDrop += a.level - b.level;
-                    highWater = b.time;
-                }
+            boolean gap = Analysis.gap(a, b);
+            if (!gap && (!Analysis.adjacent(a, b) || a.screen == Sample.UNKNOWN)) {
                 session = b.time;
                 continue;
             }
             long start = Math.max(highWater, a.time), end = Math.min(range.to, b.time);
             if (end <= start) continue;
-            if (a.boundary || a.screen != Sample.UNLOCKED) session = start;
+            // Never spread a net meter change across a gap, even when app events survived.
+            if (gap && start == a.time && end == b.time) {
+                longGaps++;
+                gapNetDrop += a.level - b.level;
+                gapDuration += end - start;
+                lastGapStart = start;
+                lastGapEnd = end;
+            }
+            if (gap || a.boundary || a.screen != Sample.UNLOCKED) session = start;
             highWater = end;
             double rate = rates[i - 1];
             while (start < end) {
@@ -209,24 +229,35 @@ final class UsageReport {
                     tomorrow = range.midnight(date.plusDays(1));
                 }
                 long stop = Math.min(end, tomorrow), ms = stop - start;
-                total.add(a, ms, rate * ms);
-                days.computeIfAbsent(date, ignored -> new Totals()).add(a, ms, rate * ms);
-                if (a.screen == Sample.UNLOCKED) {
+                if (!gap) {
+                    total.add(a, ms, rate * ms);
+                    days.computeIfAbsent(date, ignored -> new Totals()).add(a, ms, rate * ms);
+                }
+                if (gap ? GapRecovery.eligible(a, b) : a.screen == Sample.UNLOCKED) {
+                    int cursor = gap ? recoveredCursor : measuredCursor;
                     long pos = start;
                     while (cursor < spans.size() && pos < stop) {
                         Span s = spans.get(cursor);
                         if (s.start >= stop) break;
+                        if (s.end <= pos || s.recovered != gap) { cursor++; continue; }
                         pos = Math.max(pos, s.start);
                         long until = Math.min(stop, s.end);
                         if (until > pos) {
-                            double loss = rate * (until - pos);
-                            byPackage.computeIfAbsent(s.pkg, App::new).add(pos, until, a.plugged(), loss, midnight, session);
+                            double loss = gap ? 0 : rate * (until - pos);
+                            if (gap) {
+                                total.recover(until - pos);
+                                days.computeIfAbsent(date, ignored -> new Totals()).recover(until - pos);
+                            }
+                            byPackage.computeIfAbsent(s.pkg, App::new).add(pos, until, !gap && a.plugged(),
+                                    loss, midnight, session, gap);
                             identified += until - pos;
                             attributed += loss;
                             pos = until;
                         }
                         if (s.end <= stop) cursor++;
                     }
+                    if (gap) recoveredCursor = cursor;
+                    else measuredCursor = cursor;
                 }
                 start = stop;
             }

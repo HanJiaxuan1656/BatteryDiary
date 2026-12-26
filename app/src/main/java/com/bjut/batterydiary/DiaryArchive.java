@@ -19,7 +19,7 @@ import java.util.zip.CheckedOutputStream;
 
 /** Portable data only. No SQLite files, serialized objects, settings or access grants. */
 final class DiaryArchive {
-    private static final int MAGIC = 0x42444a31; // BDJ1
+    private static final int BDJ1 = 0x42444a31, BDJ2 = 0x42444a32;
     static final int MAX_READINGS = 150_000, MAX_SPANS = 100_000;
     private static final int MAX_PACKAGE_BYTES = 8 * 1024 * 1024;
     final long savedAt;
@@ -55,7 +55,7 @@ final class DiaryArchive {
         require(!rows.isEmpty() && rows.size() <= MAX_READINGS && spans.size() <= MAX_SPANS);
         CRC32 crc = new CRC32();
         DataOutputStream out = new DataOutputStream(new CheckedOutputStream(new BufferedOutputStream(stream), crc));
-        out.writeInt(MAGIC);
+        out.writeInt(BDJ2);
         out.writeLong(savedAt);
         out.writeInt(rows.size());
         out.writeInt(spans.size());
@@ -80,6 +80,7 @@ final class DiaryArchive {
             out.writeLong(s.end);
             out.writeByte(s.pkg.length());
             out.write(s.pkg.getBytes(StandardCharsets.US_ASCII));
+            out.writeBoolean(s.recovered);
         }
         out.writeInt((int)crc.getValue());
         out.flush();
@@ -89,7 +90,8 @@ final class DiaryArchive {
     static DiaryArchive read(InputStream stream, long now) throws IOException {
         CRC32 crc = new CRC32();
         DataInputStream in = new DataInputStream(new CheckedInputStream(new BufferedInputStream(stream), crc));
-        require(in.readInt() == MAGIC);
+        int format = in.readInt();
+        require(format == BDJ1 || format == BDJ2);
         long saved = in.readLong(), cutoff = now - 30 * Analysis.DAY;
         int count = in.readInt(), spanCount = in.readInt();
         require(saved > 0 && saved <= now && count > 0 && count <= MAX_READINGS
@@ -115,9 +117,11 @@ final class DiaryArchive {
             require(bytes <= MAX_PACKAGE_BYTES);
             in.readFully(name);
             String pkg = new String(name, StandardCharsets.US_ASCII);
-            UsageReport.Span span = new UsageReport.Span(start, end, pkg);
+            int recovered = format == BDJ2 ? in.readUnsignedByte() : 0;
+            require(recovered <= 1);
+            UsageReport.Span span = new UsageReport.Span(start, end, pkg, recovered == 1);
             validate(span, saved);
-            if (end > cutoff) spans.add(new UsageReport.Span(Math.max(start, cutoff), end, pkg));
+            if (end > cutoff) spans.add(new UsageReport.Span(Math.max(start, cutoff), end, pkg, span.recovered));
         }
         int checksum = (int)crc.getValue();
         require(in.readInt() == checksum && in.read() == -1 && !rows.isEmpty());

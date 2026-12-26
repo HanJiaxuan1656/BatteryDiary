@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.zip.CRC32;
 import static org.junit.Assert.*;
 
 public class DiaryArchiveTest {
@@ -42,6 +43,28 @@ public class DiaryArchiveTest {
                 Arrays.copyOf(data, data.length-1), Arrays.copyOf(data, data.length+1)}) {
             assertThrows(IOException.class, () -> DiaryArchive.read(new ByteArrayInputStream(invalid), NOW));
         }
+    }
+    private byte[] checksum(byte[] data) {
+        CRC32 crc = new CRC32();
+        crc.update(data, 0, data.length - 4);
+        ByteBuffer.wrap(data).putInt(data.length - 4, (int) crc.getValue());
+        return data;
+    }
+    @Test public void recoveredFlagRoundTripsAndOldArchivesRemainReadable() throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        new DiaryArchive(NOW, example().rows, Collections.singletonList(
+                new UsageReport.Span(NOW-60000, NOW, "org.example.app", true))).write(out);
+        byte[] data = out.toByteArray();
+        assertEquals(0x42444a32, ByteBuffer.wrap(data).getInt());
+        assertTrue(DiaryArchive.read(new ByteArrayInputStream(data), NOW).spans.get(0).recovered);
+        data[data.length-5] = 2;
+        assertThrows(IOException.class, () -> DiaryArchive.read(new ByteArrayInputStream(checksum(data)), NOW));
+        // A one-span BDJ1 file ends directly after the package name, then CRC.
+        byte[] old = Arrays.copyOf(data, data.length-1);
+        ByteBuffer.wrap(old).putInt(0, 0x42444a31);
+        DiaryArchive original = DiaryArchive.read(new ByteArrayInputStream(checksum(old)), NOW);
+        assertFalse(original.spans.get(0).recovered);
+        assertEquals("org.example.app", original.spans.get(0).pkg);
     }
     @Test public void csvUsesUtcAndEmptyUnavailableFieldsWithoutAppNames() throws IOException {
         ByteArrayOutputStream stream = new ByteArrayOutputStream();

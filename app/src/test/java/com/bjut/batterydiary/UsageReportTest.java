@@ -117,6 +117,62 @@ public class UsageReportTest {
         assertEquals(8, report.total.litRate(), .001);
         assertTrue(Double.isNaN(UsageReport.summary(new Range(null, DAY, ZERO, ZONE), rows).coverage()));
     }
+    @Test public void recoveryCountsTimeButNeverLossOrCoverageAndCannotDoubleCount() {
+        long start = NINE + 5*MINUTE, end = NINE + 30*MINUTE;
+        List<Sample> rows = Arrays.asList(on(NINE, 80), on(start, 79), on(end, 70), on(end+5*MINUTE, 69));
+        Span recovered = new Span(start, end, "video", true);
+        UsageReport r = report(rows, new Span(NINE, end+5*MINUTE, "video"), recovered, recovered);
+        assertEquals(35*MINUTE, r.total.unlocked);
+        assertEquals(25*MINUTE, r.total.recovered);
+        assertEquals(10*MINUTE, r.total.covered);
+        assertEquals(12, r.total.litRate(), .001);
+        assertEquals(9, r.gapNetDrop);
+        assertEquals(2, r.total.drop, .001);
+        assertEquals(2, r.attributed, .001);
+        assertEquals(35*MINUTE, r.identified);
+        App video = r.apps.get(0);
+        assertEquals(3, video.groups.size());
+        assertEquals(10*MINUTE, video.measuredDischarge());
+        assertEquals(25*MINUTE, video.groups.get(1).recovered);
+        assertEquals(35*MINUTE, video.used);
+    }
+    @Test public void recoveryOnlyCrossesMidnightWithoutCreatingMeterChangesOrPlugTime() {
+        long a = ZERO - 20*MINUTE, b = ZERO + 10*MINUTE;
+        List<Sample> rows = Arrays.asList(s(a, 80, Sample.UNLOCKED, 1, true), on(b, 76));
+        List<Span> recovered = Collections.singletonList(new Span(a, b, "video", true));
+        UsageReport r = new UsageReport(TODAY, rows, recovered);
+        assertTrue(r.total.hasData());
+        assertEquals(0, r.coverage(), 0);
+        assertEquals(0, r.total.charging + r.total.discharging);
+        assertEquals(0, r.gapNetDrop);
+        assertEquals(10*MINUTE, r.total.unlocked);
+        assertEquals(0, r.apps.get(0).measuredDischarge());
+        assertEquals(r.total.unlocked, new Journal.Overview(rows, TODAY, Analysis.HOUR, recovered).today.total.unlocked);
+        UsageReport week = new UsageReport(new Range(DATE, WEEK, TODAY.to, ZONE), rows, recovered);
+        assertEquals(20*MINUTE, week.days.get(DATE.minusDays(1)).recovered);
+        assertEquals(10*MINUTE, week.days.get(DATE).recovered);
+        assertEquals(2, week.apps.get(0).groups.size());
+        assertEquals(0, week.attributed, 0);
+    }
+    @Test public void fieldGapIntervalsStayUnmeasuredAndNeverBridgeAStop() {
+        long[] gaps = {1466138, 7236723, 1097660, 969613, 1181173};
+        long time = NINE, total = 0;
+        List<Sample> rows = new ArrayList<>();
+        rows.add(on(time, 80));
+        for (long ms : gaps) {
+            total += ms;
+            time += ms;
+            rows.add(on(time, 70));
+        }
+        rows.add(s(time + 20*MINUTE, 60, Sample.UNLOCKED, 0, true));
+        UsageReport r = report(rows, new Span(NINE, time, "do-not-extrapolate"),
+                new Span(time, time + 20*MINUTE, "stopped", true));
+        assertEquals(5, r.longGaps);
+        assertEquals(total, r.gapDuration);
+        assertEquals(time, r.lastGapEnd);
+        assertFalse(r.total.hasData());
+        assertTrue(r.apps.isEmpty());
+    }
     @Test public void overnightGapIsNetChangeOnlyAndNotSplitAcrossDaysOrStops() {
         Range night = TODAY.lastNight();
         List<Sample> rows = Arrays.asList(s(night.from, 85, Sample.OFF, 0, true),

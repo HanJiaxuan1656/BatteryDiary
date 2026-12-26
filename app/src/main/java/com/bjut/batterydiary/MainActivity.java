@@ -111,7 +111,7 @@ public final class MainActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         BatteryWidget.refresh(this, null);
-        if (page == USAGE) checkpoint();
+        checkpoint();
         journal.listener = journalChanged;
         reload(false);
         handler.postDelayed(liveRefresh, 5000);
@@ -119,6 +119,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onStop() {
         if (journal.listener == journalChanged) journal.listener = null;
+        if (!isChangingConfigurations()) checkpoint();
         ++request;
         handler.removeCallbacks(liveRefresh);
         updates.stop();
@@ -241,7 +242,7 @@ public final class MainActivity extends Activity {
     void setTracking() {
         if (journal.restoring()) { message("正在恢复日记，请稍后再开启记录。"); return; }
         Intent service = new Intent(this, RecorderService.class);
-        if (running()) { stopService(service); return; }
+        if (running()) { stopRecording(this); return; }
         try {
             startForegroundService(service);
             if (needsPermission()) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, TRACK_REQUEST);
@@ -289,7 +290,7 @@ public final class MainActivity extends Activity {
     void controls(LinearLayout parent, int gap) {
         LinearLayout box = ui.card(parent, gap);
         ui.pad(box, 16, 3);
-        toggle(box, R.drawable.ic_record, "连续记录", running() ? "记录中 · 约每分钟采样" : "记录电池趋势、亮屏时间与用电日记",
+        toggle(box, R.drawable.ic_record, "连续记录", running() ? "服务运行中 · 唤醒时约每分钟采样" : "记录电池趋势、亮屏时间与用电日记",
                 running(), this::setTracking);
         ui.divider(box);
         boolean on = preferences.getBoolean(ALERT_KEY, false);

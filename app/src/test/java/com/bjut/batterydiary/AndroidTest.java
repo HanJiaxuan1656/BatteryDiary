@@ -12,6 +12,7 @@ import android.content.pm.PackageInfo;
 import android.database.sqlite.SQLiteDatabase;
 import android.os.PowerManager;
 import org.robolectric.shadows.ShadowAlertDialog;
+import org.robolectric.shadows.ShadowUsageStatsManager.EventBuilder;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import android.app.NotificationManager;
@@ -199,7 +200,7 @@ public class AndroidTest {
         journal.add(new Sample(now-120000, 81, 0, 310, 3900, 30, 3000000, true, Sample.UNLOCKED));
         assertEquals(1, read().size());
         SQLiteDatabase db = journal.getWritableDatabase();
-        db.execSQL("INSERT INTO foreground VALUES(?,?,?)", new Object[]{now-120000, now-60000, "example.old"});
+        db.execSQL("INSERT INTO foreground (begin_ms,end_ms,pkg,recovered) VALUES(?,?,?,1)", new Object[]{now-120000, now-60000, "example.old"});
         AtomicReference<DiaryArchive> saved = new AtomicReference<>();
         journal.snapshot(true, saved::set);
         await(() -> saved.get() != null);
@@ -221,6 +222,7 @@ public class AndroidTest {
         assertTrue(result.get());
         assertEquals(81, read().get(0).level);
         assertEquals("example.old", db.compileStatement("SELECT pkg FROM foreground").simpleQueryForString());
+        assertEquals(1, db.compileStatement("SELECT recovered FROM foreground").simpleQueryForLong());
     }
     @Test public void restoreAndRecorderAreMutuallyExclusive() throws Exception {
         Sample row = Battery.from(app, reading(56, 0), true).value;
@@ -523,6 +525,7 @@ public class AndroidTest {
             }
         }
         RecorderService.prefs(app).edit().putInt(RecorderService.DESIGN_KEY, 5000).commit();
+        assertEquals(903, read().size()); // Finish seeding all three days before launching the UI.
         screen = Robolectric.buildActivity(MainActivity.class).setup();
         shows("74%"); draw("recorded");
         click("趋势"); shows("有效采样"); click("6 小时"); await(() -> find(content(), "6 小时").isSelected()); shows("301"); draw("chart");
@@ -561,9 +564,12 @@ public class AndroidTest {
         assertEquals(grant, UsageCapture.allowed(app));
     }
     private UsageReport report() throws Exception {
-        AtomicReference<UsageReport> result = new AtomicReference<>();
         UsageReport.Range r = new UsageReport.Range(null, UsageReport.MONTH,
                 System.currentTimeMillis(), ZoneId.systemDefault());
+        return report(r);
+    }
+    private UsageReport report(UsageReport.Range r) throws Exception {
+        AtomicReference<UsageReport> result = new AtomicReference<>();
         journal.usage(r, (data, daily, unavailable) -> result.set(data));
         await(() -> result.get() != null);
         return result.get();
@@ -593,9 +599,9 @@ public class AndroidTest {
         }
         read();
         SQLiteDatabase db = journal.getWritableDatabase();
-        db.execSQL("INSERT INTO foreground VALUES(?,?,?)", new Object[]{yesterday+8*Analysis.HOUR,
+        db.execSQL("INSERT INTO foreground (begin_ms,end_ms,pkg) VALUES(?,?,?)", new Object[]{yesterday+8*Analysis.HOUR,
                 yesterday+10*Analysis.HOUR, "example.reader"});
-        db.execSQL("INSERT INTO foreground VALUES(?,?,?)", new Object[]{yesterday+12*Analysis.HOUR,
+        db.execSQL("INSERT INTO foreground (begin_ms,end_ms,pkg) VALUES(?,?,?)", new Object[]{yesterday+12*Analysis.HOUR,
                 yesterday+13*Analysis.HOUR, "missing.app"});
         screen = Robolectric.buildActivity(MainActivity.class).setup();
         click("分析"); shows("按日"); click("‹");
@@ -655,6 +661,7 @@ public class AndroidTest {
         try {
             db.execSQL("DROP TABLE IF EXISTS reading");
             db.execSQL("DROP TABLE IF EXISTS foreground");
+            db.execSQL("DROP TABLE IF EXISTS legacy_gap");
             db.execSQL("CREATE TABLE reading(time INTEGER,level INTEGER,source INTEGER,temp INTEGER,mv INTEGER,ua INTEGER,uah INTEGER,boundary INTEGER)");
             db.execSQL("INSERT INTO reading VALUES(?,76,0,320,3900,10,3300000,1)", new Object[]{System.currentTimeMillis()-1000});
             db.setVersion(1);
@@ -663,6 +670,225 @@ public class AndroidTest {
         assertEquals(76, old.level);
         assertEquals(Sample.UNKNOWN, old.screen);
         assertEquals(0, report().total.covered);
+    }
+    private final long min = Analysis.MINUTE;
+    private UsageReport.Range yesterday() {
+        return new UsageReport.Range(LocalDate.now().minusDays(1), UsageReport.DAY,
+                System.currentTimeMillis(), ZoneId.systemDefault());
+    }
+    private Sample videoSample(long time, int level, boolean first) {
+        return new Sample(time, level, 0, 300, 3900, -500000, 3200000, first, Sample.UNLOCKED);
+    }
+    private void event(String pkg, long time, int type) {
+        shadowOf(app.getSystemService(UsageStatsManager.class)).addEvent(pkg, time, type);
+    }
+    @Test public void recoverVideoWithMatchingPauseAndNoExtraLossOnRepeatedReports() throws Exception {
+        usageAccess(true);
+        UsageReport.Range day = yesterday();
+        long t = day.from + 9*Analysis.HOUR;
+        event("example.video", t, UsageEvents.Event.ACTIVITY_RESUMED);
+        event("example.video", t+30*min, UsageEvents.Event.ACTIVITY_PAUSED);
+        journal.add(videoSample(t, 80, true));
+        journal.add(videoSample(t+5*min, 79, false));
+        journal.add(videoSample(t+30*min, 72, false));
+        for (int i = 0; i < 2; ++i) {
+            UsageReport r = report(day);
+            assertEquals(30*min, r.total.unlocked);
+            assertEquals(30*min, r.apps.get(0).used);
+            assertEquals(25*min, r.total.recovered);
+            assertEquals(5*min, r.total.covered);
+            assertEquals(1, r.total.drop, 0.001);
+            assertEquals(1, r.apps.get(0).drop, 0.001);
+            assertEquals(0, r.pendingGaps);
+            assertTrue(Double.isNaN(r.total.litRate()));
+        }
+        assertEquals(2, journal.getReadableDatabase().compileStatement("SELECT count(*) FROM foreground").simpleQueryForLong());
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("分析"); shows("按日"); click("‹"); shows("25 分钟 来自系统补录");
+        shows("30 分钟"); shows("最近采样"); shows("含补录 25 分钟");
+        draw("recovery-mixed");
+        click("example.video");
+        AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
+        assertNotNull(find(details.getWindow().getDecorView(), "参与掉电估算"));
+        assertNotNull(find(details.getWindow().getDecorView(), "系统补录，仅计时长"));
+        details.dismiss();
+    }
+    @Test public void recoverSwitchesLockAndUnlockThenCarryActiveAppIntoRegularSamples() throws Exception {
+        usageAccess(true);
+        UsageReport.Range day = yesterday();
+        long t = day.from + 9*Analysis.HOUR;
+        event("example.video", t+min, UsageEvents.Event.ACTIVITY_RESUMED);
+        event("example.chat", t+6*min, UsageEvents.Event.ACTIVITY_RESUMED);
+        event("example.video", t+6*min+30, UsageEvents.Event.ACTIVITY_PAUSED);
+        event("android", t+8*min, UsageEvents.Event.KEYGUARD_SHOWN);
+        event("android", t+9*min, UsageEvents.Event.SCREEN_NON_INTERACTIVE);
+        event("android", t+14*min, UsageEvents.Event.SCREEN_INTERACTIVE);
+        event("example.video", t+15*min, UsageEvents.Event.ACTIVITY_RESUMED);
+        event("android", t+18*min, UsageEvents.Event.KEYGUARD_HIDDEN);
+        journal.add(videoSample(t, 80, true));
+        journal.add(videoSample(t+30*min, 76, false));
+        journal.add(videoSample(t+31*min, 75, false));
+        UsageReport r = report(day);
+        assertEquals(19*min, r.total.recovered);
+        assertEquals(20*min, r.identified);
+        assertEquals(18*min, r.apps.get(0).used);
+        assertEquals(min, r.apps.get(0).measuredDischarge());
+        assertEquals(2*min, r.apps.get(1).recovered);
+        assertEquals(1, r.attributed, .001);
+    }
+    @Test public void recoveredTimesPersistOnHomeAndAnalysisWithoutNeedingAnotherSystemQuery() throws Exception {
+        usageAccess(true);
+        long end = System.currentTimeMillis(), start = end - 30*min;
+        event("example.video", start, UsageEvents.Event.ACTIVITY_RESUMED);
+        journal.add(videoSample(start, 80, true));
+        journal.add(videoSample(end, 74, false));
+        journal.finishUsage();
+        assertEquals(2, read().size());
+        journal.close();
+        usageAccess(false);
+        AtomicReference<Journal.Overview> home = new AtomicReference<>();
+        journal.overview(6*Analysis.HOUR, home::set);
+        await(() -> home.get() != null);
+        UsageReport today = home.get().today;
+        UsageReport analysis = report(today.range);
+        assertEquals(end - Math.max(start, today.range.from), today.total.recovered);
+        assertEquals(today.total.recovered, analysis.total.recovered);
+        assertEquals(today.total.unlocked, analysis.total.unlocked);
+        assertEquals(0, today.total.covered);
+        assertEquals(0, today.total.drop, 0);
+        assertTrue(Double.isNaN(today.total.litRate()));
+    }
+    @Test public void recoveryRequiresValidBoundsAndDoesNotExtrapolateBeyondAnObservedStop() throws Exception {
+        usageAccess(true);
+        long t = yesterday().from + 9*Analysis.HOUR;
+        Sample first = videoSample(t, 80, true);
+        assertFalse(GapRecovery.eligible(first, videoSample(t+15*min, 79, false)));
+        assertFalse(GapRecovery.eligible(first, videoSample(t+Analysis.DAY+1, 60, false)));
+        assertFalse(GapRecovery.eligible(first, new Sample(t+20*min, 79, 0, 300, 3900, 0, 0, false)));
+        event("example.video", t+min, UsageEvents.Event.ACTIVITY_RESUMED);
+        event("example.video", t+3*min, UsageEvents.Event.ACTIVITY_STOPPED);
+        event("example.video", t+4*min, UsageEvents.Event.ACTIVITY_RESUMED);
+        event("android", t+6*min, UsageEvents.Event.SCREEN_NON_INTERACTIVE);
+        event("android", t+8*min, UsageEvents.Event.SCREEN_INTERACTIVE);
+        event("example.video", t+9*min, UsageEvents.Event.ACTIVITY_RESUMED);
+        journal.add(first);
+        journal.add(videoSample(t+25*min, 71, false));
+        assertEquals(4*min, report(yesterday()).total.recovered);
+    }
+    @Test public void recoveryIgnoresDelayedStopFromAnotherActivityOfTheSameApp() throws Exception {
+        usageAccess(true);
+        long t = yesterday().from + 9*Analysis.HOUR;
+        UsageStatsManager manager = app.getSystemService(UsageStatsManager.class);
+        String[] names = {"Home", "Player", "Home", "Player"};
+        int[] types = {UsageEvents.Event.ACTIVITY_RESUMED, UsageEvents.Event.ACTIVITY_RESUMED,
+                UsageEvents.Event.ACTIVITY_STOPPED, UsageEvents.Event.ACTIVITY_PAUSED};
+        int[] offsets = {1, 2, 3, 26};
+        for (int i = 0; i < types.length; ++i) {
+            shadowOf(manager).addEvent(EventBuilder.buildEvent().setPackage("example.video").setClass(names[i])
+                    .setTimeStamp(t+offsets[i]*min).setEventType(types[i]).build());
+        }
+        journal.add(videoSample(t, 80, true));
+        journal.add(videoSample(t+30*min, 75, false));
+        assertEquals(25*min, report(yesterday()).total.recovered);
+    }
+    @Test public void recoveryRejectsEmptyEventsRestartsRebootsAndPermissionChanges() throws Exception {
+        usageAccess(true);
+        UsageReport.Range day = yesterday();
+        long t = day.from + 9*Analysis.HOUR;
+        event("example.video", t, UsageEvents.Event.ACTIVITY_RESUMED);
+        journal.add(videoSample(t, 80, true));
+        journal.add(videoSample(t+min, 79, false));
+        journal.add(videoSample(t+30*min, 77, false)); // No events in this interval.
+        event("example.video", t+31*min, UsageEvents.Event.ACTIVITY_RESUMED);
+        event("android", t+50*min, UsageEvents.Event.DEVICE_SHUTDOWN);
+        journal.add(videoSample(t+60*min, 74, false));
+        event("example.video", t+61*min, UsageEvents.Event.ACTIVITY_RESUMED);
+        journal.add(videoSample(t+90*min, 73, true));
+        event("example.video", t+91*min, UsageEvents.Event.ACTIVITY_RESUMED);
+        journal.usagePermissionChanged();
+        journal.add(videoSample(t+120*min, 70, false));
+        read();
+        usageAccess(false);
+        event("example.video", t+121*min, UsageEvents.Event.ACTIVITY_RESUMED);
+        journal.add(videoSample(t+150*min, 65, false));
+        read();
+        usageAccess(true);
+        journal.add(videoSample(t+180*min, 61, false));
+        UsageReport r = report(day);
+        assertEquals(0, r.total.recovered);
+        assertEquals(min, r.identified);
+        assertEquals(0, r.pendingGaps);
+    }
+    @Test public void recoverLegacyOnlyAfterConfirmationAndOnlyOnce() throws Exception {
+        usageAccess(true);
+        UsageReport.Range day = yesterday();
+        long t = day.from + 9*Analysis.HOUR;
+        SQLiteDatabase db = journal.getWritableDatabase();
+        try {
+            db.execSQL("DROP TABLE legacy_gap");
+            db.execSQL("DROP TABLE foreground");
+            db.execSQL("CREATE TABLE foreground (begin_ms INTEGER, end_ms INTEGER, pkg TEXT)");
+            db.execSQL("CREATE INDEX foreground_time ON foreground(end_ms)");
+            db.execSQL("INSERT INTO foreground VALUES(?,?,?)", new Object[]{t-min, t, "example.old"});
+            db.execSQL("INSERT INTO reading VALUES(?,80,0,300,3900,10,3300000,1,1)", new Object[]{t});
+            db.execSQL("INSERT INTO reading VALUES(?,75,0,300,3900,10,3300000,0,1)", new Object[]{t+30*min});
+            db.execSQL("INSERT INTO reading VALUES(?,71,0,300,3900,10,3300000,1,1)", new Object[]{t+60*min});
+            db.setVersion(2);
+        } finally { journal.close(); }
+        event("example.video", t+min, UsageEvents.Event.ACTIVITY_RESUMED);
+        event("example.video", t+21*min, UsageEvents.Event.ACTIVITY_PAUSED);
+        assertEquals(1, report(day).pendingGaps);
+        assertEquals(0, journal.getReadableDatabase().compileStatement("SELECT recovered FROM foreground").simpleQueryForLong());
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("分析"); shows("按日"); click("‹"); shows("补录缺失时长");
+        click("补录缺失时长");
+        ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
+        assertEquals(0, report(day).total.recovered);
+        SQLiteDatabase upgraded = journal.getWritableDatabase();
+        upgraded.execSQL("CREATE TRIGGER fail_retire BEFORE DELETE ON legacy_gap BEGIN SELECT RAISE(ABORT, 'test'); END");
+        AtomicReference<Long> failed = new AtomicReference<>(-1L);
+        journal.recoverLegacy(day, failed::set);
+        await(() -> failed.get() == null);
+        assertEquals(1, report(day).pendingGaps);
+        assertEquals(0, report(day).total.recovered);
+        upgraded.execSQL("DROP TRIGGER fail_retire");
+        click("补录缺失时长");
+        ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        shows("20 分钟 来自系统补录"); shows("仅计时长"); shows("前台应用时长");
+        assertNull(find(content(), "补录缺失时长"));
+        assertNull(find(content(), "约 0.0%"));
+        draw("recovery-only");
+        AtomicReference<Long> second = new AtomicReference<>();
+        journal.recoverLegacy(day, second::set);
+        await(() -> second.get() != null);
+        assertEquals(0L, second.get().longValue());
+        UsageReport r = report(day);
+        assertEquals(20*min, r.total.unlocked);
+        assertEquals(0, r.total.covered);
+        assertEquals(0, r.pendingGaps);
+        assertEquals(2, journal.getReadableDatabase().compileStatement("SELECT count(*) FROM foreground").simpleQueryForLong());
+    }
+    @Test public void recorderRecoversOnlyWhenOptedInAndStartsANewSession() throws Exception {
+        RecorderService first = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            assertEquals(android.app.Service.START_NOT_STICKY, first.onStartCommand(null, 0, 1));
+            assertFalse(RecorderService.running());
+            assertEquals(android.app.Service.START_STICKY, first.onStartCommand(new Intent(), 0, 2));
+        } finally { first.onDestroy(); }
+        int oldCount = read().size();
+        RecorderService restarted = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            assertEquals(android.app.Service.START_STICKY, restarted.onStartCommand(null, 0, 3));
+            assertTrue(read().get(oldCount).boundary);
+            assertEquals(android.app.Service.START_NOT_STICKY, restarted.onStartCommand(
+                    new Intent("com.bjut.batterydiary.STOP"), 0, 4));
+        } finally { restarted.onDestroy(); }
+        RecorderService stopped = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            assertEquals(android.app.Service.START_NOT_STICKY, stopped.onStartCommand(null, 0, 5));
+            assertFalse(RecorderService.running());
+        } finally { stopped.onDestroy(); }
+        read();
     }
     @Test public void usageBatchesPersistAndDrillDownWithoutCountingChatTwice() throws Exception {
         usageAccess(true);

@@ -20,6 +20,7 @@ import android.widget.Toast;
 public final class RecorderService extends Service {
     private static final String CHANNEL = "recording", REMINDER = "charge80";
     private static final String STOP = "com.bjut.batterydiary.STOP";
+    private static final String RESUMABLE = "resumableRecording";
     private static final int ONGOING = 1, ALERT = 2;
     // Preserve the original preference and channel IDs across upgrades.
     static final String ALERT_KEY = "alert80", TARGET_KEY = "alertTarget", DESIGN_KEY = "design";
@@ -46,6 +47,10 @@ public final class RecorderService extends Service {
         return c.getSharedPreferences("settings", MODE_PRIVATE);
     }
     static boolean running() { return active != null; }
+    static void stopRecording(Context app) {
+        prefs(app).edit().remove(RESUMABLE).apply();
+        app.stopService(new Intent(app, RecorderService.class));
+    }
     static int alertTarget(Context c) {
         int target = prefs(c).getInt(TARGET_KEY, 80);
         return target >= MIN_TARGET && target <= MAX_TARGET ? target : 80;
@@ -80,11 +85,14 @@ public final class RecorderService extends Service {
     };
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
-        if (intent == null || STOP.equals(intent.getAction()) || Journal.get(this).restoring()) {
+        // Only Android's restart of an opted-in service may arrive without a start intent.
+        if ((intent == null ? !prefs(this).getBoolean(RESUMABLE, false) : STOP.equals(intent.getAction()))
+                || Journal.get(this).restoring()) {
+            prefs(this).edit().remove(RESUMABLE).apply();
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (active == this) return START_NOT_STICKY;
+        if (active == this) return START_STICKY;
         notifications = getSystemService(NotificationManager.class);
         notifications.createNotificationChannel(new NotificationChannel(CHANNEL,
                 "连续记录", NotificationManager.IMPORTANCE_LOW));
@@ -93,11 +101,13 @@ public final class RecorderService extends Service {
         try {
             startForeground(ONGOING, ongoing("正在读取电池信息"));
         } catch (RuntimeException e) {
+            prefs(this).edit().remove(RESUMABLE).apply();
             Toast.makeText(this, "系统未允许启动连续记录", Toast.LENGTH_LONG).show();
             stopSelf();
             return START_NOT_STICKY;
         }
         active = this;
+        prefs(this).edit().putBoolean(RESUMABLE, true).apply();
         try {
             appOps = getSystemService(AppOpsManager.class);
             if (appOps != null) appOps.startWatchingMode(AppOpsManager.OPSTR_GET_USAGE_STATS, getPackageName(), permissionChanged);
@@ -111,7 +121,7 @@ public final class RecorderService extends Service {
         registerReceiver(screenChanges, display);
         tick.run();
         notifyView();
-        return START_NOT_STICKY;
+        return START_STICKY;
     }
 
     private PendingIntent openApp() {
@@ -157,7 +167,7 @@ public final class RecorderService extends Service {
     }
     static void clearHistory(Context app) {
         if (active != null) active.clearing = true;
-        app.stopService(new Intent(app, RecorderService.class));
+        stopRecording(app);
         Journal.get(app).clear();
     }
     static void checkpoint() {

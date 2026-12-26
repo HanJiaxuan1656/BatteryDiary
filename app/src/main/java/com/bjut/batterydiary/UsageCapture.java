@@ -6,6 +6,7 @@ import android.app.usage.UsageStatsManager;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.database.sqlite.SQLiteDatabase;
+import android.os.Build;
 import android.os.Process;
 import java.util.ArrayList;
 import java.util.List;
@@ -41,18 +42,27 @@ final class UsageCapture {
         foreground = null;
     }
     void record(SQLiteDatabase db, Sample next) {
+        // A permission change or a recorder restart must break the recovery window too.
+        if ((!tracking && next.screen == Sample.UNKNOWN) || !allowed(app)) { reset(); return; }
         if (last != null && !Analysis.adjacent(last, next)) {
-            flush(db); // Preserve the final partial batch, never bridge a restart or sleep gap.
+            Sample before = last;
+            flush(db);
+            if (last == null) return; // Permission was lost during the flush.
+            String previous = foreground;
             reset();
+            if (GapRecovery.eligible(before, next)) {
+                GapRecovery recovered = recover(before, next, previous);
+                if (recovered != null) {
+                    save(db, recovered.spans);
+                    foreground = recovered.ongoing;
+                } else if (!allowed(app)) return;
+            }
         }
         boolean unlocked = next.screen == Sample.UNLOCKED;
-        // Drop an unfinished batch as soon as access is lost, even if permission
-        // is granted again before the next ten-minute checkpoint.
-        if ((tracking || unlocked) && !allowed(app)) {
-            reset();
-            return;
+        if (tracking && (!unlocked || next.time - since >= 10 * Analysis.MINUTE)) {
+            flush(db, next.time);
+            if (last == null) return;
         }
-        if (tracking && (!unlocked || next.time - since >= 10 * Analysis.MINUTE)) flush(db, next.time);
         if (!unlocked) {
             tracking = false;
             foreground = null;
@@ -81,17 +91,31 @@ final class UsageCapture {
             since = end;
             return;
         }
+        if (!allowed(app)) { reset(); return; }
+        save(db, spans);
+        since = end;
+    }
+    GapRecovery recover(Sample a, Sample b, String previous) {
+        if (Build.VERSION.SDK_INT < 28 || !GapRecovery.eligible(a, b) || !allowed(app)) return null;
+        try {
+            UsageStatsManager manager = app.getSystemService(UsageStatsManager.class);
+            UsageEvents events = manager.queryEvents(a.time, b.time + 1);
+            if (events == null) throw new IllegalStateException("Usage events unavailable");
+            GapRecovery result = GapRecovery.replay(a, b, previous, events);
+            return allowed(app) ? result : null;
+        } catch (RuntimeException e) {
+            unavailable = true;
+            return null;
+        }
+    }
+    private static void save(SQLiteDatabase db, List<Span> spans) {
         if (!spans.isEmpty()) {
             db.beginTransaction();
             try {
-                for (Span span : spans) {
-                    db.execSQL("INSERT INTO foreground (begin_ms,end_ms,pkg) VALUES (?,?,?)",
-                            new Object[]{span.start, span.end, span.pkg});
-                }
+                Journal.insertSpans(db, spans);
                 db.setTransactionSuccessful();
             } finally { db.endTransaction(); }
         }
-        since = end;
     }
     private List<Span> read(long start, long end) {
         UsageStatsManager manager = app.getSystemService(UsageStatsManager.class);
