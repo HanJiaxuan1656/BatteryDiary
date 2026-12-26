@@ -85,11 +85,19 @@ final class Journal extends SQLiteOpenHelper {
         return db;
     }
 
-    void add(Sample s) {
-        write(db -> {
+    void add(Sample s) { add(s, null); }
+    void add(Sample reading, SamplingStats stats) {
+        write(stats, db -> {
+            // If the first insert failed, the first row that actually survives must still
+            // separate this recording from data saved before the user stopped or restarted.
+            Sample s = stats != null && stats.savedAt == 0 && !reading.boundary
+                    ? new Sample(reading.time, reading.level, reading.source, reading.temperature,
+                            reading.millivolts, reading.microamps, reading.microampHours, true, reading.screen)
+                    : reading;
             db.execSQL("INSERT INTO reading VALUES (?,?,?,?,?,?,?,?,?)", new Object[]{
                     s.time, s.level, s.source, s.temperature, s.millivolts, s.microamps,
                     s.microampHours, s.boundary ? 1 : 0, s.screen});
+            if (stats != null) stats.savedAt = System.currentTimeMillis();
             capture.record(db, s);
         });
     }
@@ -117,6 +125,9 @@ final class Journal extends SQLiteOpenHelper {
     }
 
     private void write(Consumer<SQLiteDatabase> action) {
+        write(null, action);
+    }
+    private void write(SamplingStats stats, Consumer<SQLiteDatabase> action) {
         io.execute(() -> {
             try {
                 action.accept(open());
@@ -124,6 +135,7 @@ final class Journal extends SQLiteOpenHelper {
                 main.removeCallbacks(written);
                 main.post(written);
             } catch (SQLiteException e) {
+                if (stats != null) stats.failedAt = System.currentTimeMillis();
                 Log.e("Journal", "Write failed", e);
                 main.post(() -> {
                     error = true;

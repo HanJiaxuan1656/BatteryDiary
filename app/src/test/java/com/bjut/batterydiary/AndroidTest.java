@@ -1,9 +1,11 @@
 package com.bjut.batterydiary;
 
 import android.app.Application;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.AppOpsManager;
 import android.app.KeyguardManager;
+import android.app.AlarmManager;
 import android.app.usage.UsageEvents;
 import android.app.usage.UsageStatsManager;
 import android.appwidget.AppWidgetManager;
@@ -11,7 +13,12 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.database.sqlite.SQLiteDatabase;
 import android.os.PowerManager;
+import android.provider.Settings;
 import org.robolectric.shadows.ShadowAlertDialog;
+import org.robolectric.shadows.ShadowBuild;
+import org.robolectric.shadows.ShadowToast;
+import org.robolectric.shadows.ShadowAlarmManager.ScheduledAlarm;
+import org.robolectric.shadows.ShadowSystemClock;
 import org.robolectric.shadows.ShadowUsageStatsManager.EventBuilder;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -69,8 +76,9 @@ public class AndroidTest {
         shadowOf(Looper.getMainLooper()).idle();
         assertTrue(read().isEmpty());
     }
-    @After public void finish() {
+    @After public void finish() throws Exception {
         if (screen != null) screen.pause().stop().destroy();
+        read(); // Drain queued service writes before Robolectric resets the SQLite connections.
         journal.close();
     }
     private Intent reading(int level, int plug) {
@@ -329,6 +337,252 @@ public class AndroidTest {
         } finally { service.onDestroy(); }
         assertFalse(RecorderService.running());
     }
+    private ScheduledAlarm guard() {
+        ScheduledAlarm found = null;
+        for (ScheduledAlarm alarm : shadowOf(app.getSystemService(AlarmManager.class)).getScheduledAlarms()) {
+            if (SamplingGuard.TAG.equals(alarm.getTag())) {
+                assertNull("only one sample alarm may be pending", found);
+                found = alarm;
+            }
+        }
+        return found;
+    }
+    @Test public void guardOnlyWakesWhileChargingWithExplicitOptIn() throws Exception {
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        screen.get().navigate(4);
+        assertFalse(toggle("充电时加强采样").isChecked());
+        app.sendStickyBroadcast(reading(29, 1));
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(), 0, 1);
+            ScheduledAlarm normal = guard();
+            assertEquals(AlarmManager.ELAPSED_REALTIME, normal.getType());
+            assertTrue(normal.getWindowLengthMs() >= 10*min);
+            assertFalse(normal.isAllowWhileIdle());
+            gesture(toggle("充电时加强采样"), true, false);
+            assertEquals(AlarmManager.ELAPSED_REALTIME_WAKEUP, guard().getType());
+            normal.onAlarmListener.onAlarm(); // Late delivery of the cancelled timer.
+            assertEquals(AlarmManager.ELAPSED_REALTIME_WAKEUP, guard().getType());
+            app.sendBroadcast(new Intent(Intent.ACTION_POWER_DISCONNECTED));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(AlarmManager.ELAPSED_REALTIME, guard().getType());
+            RecorderService.checkpoint(); // Sticky battery state still says charging.
+            assertEquals(AlarmManager.ELAPSED_REALTIME, guard().getType());
+            app.sendBroadcast(new Intent(Intent.ACTION_POWER_CONNECTED));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(AlarmManager.ELAPSED_REALTIME_WAKEUP, guard().getType());
+            for (Intent state : new Intent[]{reading(29, 1).putExtra(EXTRA_STATUS, BATTERY_STATUS_NOT_CHARGING),
+                    reading(95, 1).putExtra(EXTRA_STATUS, BATTERY_STATUS_FULL), reading(100, 1), reading(52, 0)}) {
+                app.sendStickyBroadcast(state);
+                shadowOf(Looper.getMainLooper()).idle();
+                assertEquals(AlarmManager.ELAPSED_REALTIME, guard().getType());
+                app.sendStickyBroadcast(reading(52, 1));
+                shadowOf(Looper.getMainLooper()).idle();
+                assertEquals(AlarmManager.ELAPSED_REALTIME_WAKEUP, guard().getType());
+            }
+            click("充电时加强采样");
+            assertEquals(AlarmManager.ELAPSED_REALTIME, guard().getType());
+            click("后台采样诊断");
+            AlertDialog diagnosis = ShadowAlertDialog.getLatestAlertDialog();
+            assertTrue(shadowOf(diagnosis).getMessage().toString().contains("不唤醒处理器"));
+            diagnosis.dismiss();
+            RecorderService.stopRecording(app);
+            assertNull(guard());
+        } finally { service.onDestroy(); }
+    }
+    @Test public void guardRearmsAfterSleepAndNeverResumesAfterClear() throws Exception {
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(), 0, 1);
+            assertEquals(1, read().size());
+            ScheduledAlarm first = guard();
+            assertEquals(SystemClock.elapsedRealtime() + 3*min, first.getTriggerAtMs());
+            ShadowSystemClock.simulateDeepSleep(java.time.Duration.ofMillis(2*min));
+            app.sendStickyBroadcast(reading(74, 0));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertSame(first.onAlarmListener, guard().onAlarmListener);
+            ShadowSystemClock.simulateDeepSleep(java.time.Duration.ofMillis(15*min));
+            shadowOf(app.getSystemService(KeyguardManager.class)).setKeyguardLocked(true);
+            shadowOf(app.getSystemService(AlarmManager.class)).fireAlarm(first);
+            await(() -> guard() != null && guard().onAlarmListener != first.onAlarmListener);
+            assertEquals(2, read().size());
+            assertTrue(RecorderService.diagnostics().contains("（系统兜底）"));
+            assertTrue(RecorderService.diagnostics().contains("深度休眠约 17 分钟"));
+            ScheduledAlarm next = guard();
+            RecorderService.clearHistory(app);
+            assertNull(guard());
+            next.onAlarmListener.onAlarm();
+            app.sendStickyBroadcast(reading(56, 1));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNull(guard());
+            assertTrue(read().isEmpty());
+        } finally { service.onDestroy(); }
+        assertNull(guard());
+    }
+    @Test public void guardRetriesInvalidBatteryAndMinuteSignalCanSampleWithoutActivity() throws Exception {
+        app.sendStickyBroadcast(reading(120, 0));
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(), 0, 1);
+            assertTrue(read().isEmpty());
+            ScheduledAlarm old = guard();
+            shadowOf(app.getSystemService(AlarmManager.class)).fireAlarm(old);
+            await(() -> guard() != null && guard().onAlarmListener != old.onAlarmListener);
+            assertTrue(RecorderService.diagnostics().contains("未取得有效读数"));
+            app.sendStickyBroadcast(reading(74, 0));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertTrue(read().get(0).boundary);
+            shadowOf(app.getSystemService(KeyguardManager.class)).setKeyguardLocked(true);
+            app.sendBroadcast(new Intent(Intent.ACTION_TIME_TICK));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(1, read().size());
+            ShadowSystemClock.simulateDeepSleep(java.time.Duration.ofMillis(min));
+            app.sendBroadcast(new Intent(Intent.ACTION_TIME_TICK));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(Sample.LOCKED, read().get(1).screen);
+            assertTrue(RecorderService.diagnostics().contains("系统分钟广播"));
+        } finally { service.onDestroy(); }
+        assertNull(guard());
+    }
+    @Test public void timerSamplesWithoutPumpingTheMainThread() throws Exception {
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(), 0, 1);
+            assertEquals(1, read().size());
+            shadowOf(app.getSystemService(KeyguardManager.class)).setKeyguardLocked(true);
+            ShadowSystemClock.advanceBy(java.time.Duration.ofMinutes(1));
+            for (int i=0; i<500 && !RecorderService.diagnostics().contains("定时采样"); ++i) Thread.sleep(10);
+            assertTrue(RecorderService.diagnostics().contains("定时采样"));
+            assertEquals(Sample.LOCKED, read().get(1).screen);
+        } finally { service.onDestroy(); }
+    }
+    @Test public void failedInsertRemainsVisibleAfterNextSuccessAndClearsWithSession() throws Exception {
+        SQLiteDatabase db = journal.getWritableDatabase();
+        db.execSQL("CREATE TRIGGER reject_reading BEFORE INSERT ON reading BEGIN SELECT RAISE(ABORT, 'test'); END");
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(), 0, 1);
+            assertTrue(read().isEmpty());
+            assertTrue(RecorderService.diagnostics().contains("最近写入失败"));
+            db.execSQL("DROP TRIGGER reject_reading");
+            app.sendStickyBroadcast(reading(73, 0));
+            shadowOf(Looper.getMainLooper()).idle();
+            List<Sample> stored = read();
+            assertEquals(1, stored.size());
+            assertTrue(stored.get(0).boundary);
+            assertFalse(RecorderService.diagnostics().contains("最近写入：暂无"));
+            assertTrue(RecorderService.diagnostics().contains("最近写入失败"));
+            RecorderService.clearHistory(app);
+            assertFalse(RecorderService.diagnostics().contains("最近写入失败"));
+        } finally {
+            db.execSQL("DROP TRIGGER IF EXISTS reject_reading");
+            service.onDestroy();
+        }
+    }
+    @Test public void interruptedChargeOnlyShowsObservedEndpoints() throws Exception {
+        UsageReport.Range day = yesterday();
+        long t = day.from + 20*Analysis.HOUR + 33*min;
+        journal.add(new Sample(t-min, 27, 1, 300, 3900, 500000, 1350000, true, Sample.OFF));
+        journal.add(new Sample(t, 29, 1, 300, 3900, 500000, 1450000, false, Sample.OFF));
+        journal.add(new Sample(t+17*min, 52, 1, 300, 3900, 500000, 2600000, false, Sample.OFF));
+        UsageReport r = report(day);
+        assertEquals(17*min, r.gapDuration);
+        assertEquals(-23, r.gapNetDrop);
+        assertEquals(min, r.total.covered);
+        assertEquals(0, r.total.drop, 0);
+        List<Sample> rows = read();
+        assertEquals(3, rows.size());
+        assertEquals(0, new Analysis.Capacity(Analysis.sessions(rows, false, day.to)).count);
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("日记"); shows("采样中断 17 分钟"); shows("29% → 52%，净升 23 个百分点");
+        draw("charging-gap");
+        click("分析"); shows("按日"); click("‹"); shows("20:33 – 20:50，29% → 52%");
+        click("如何减少采样中断？");
+        shows("后台记录设置");
+        click("后台采样诊断");
+        AlertDialog info = ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(shadowOf(info).getMessage().toString().contains("连续记录未运行"));
+        info.dismiss();
+        screen.get().onBackPressed();
+        shows("20:33 – 20:50，29% → 52%");
+    }
+    @Test public void backgroundGuideOpensPublicSettingsAndRefreshesAfterReturn() throws Exception {
+        ShadowBuild.setBrand("Redmi");
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        MainActivity activity = screen.get();
+        PowerManager power = activity.getSystemService(PowerManager.class);
+        ActivityManager manager = activity.getSystemService(ActivityManager.class);
+        shadowOf(manager).setBackgroundRestricted(true);
+        shadowOf(power).setIsPowerSaveMode(true);
+        activity.navigate(1);
+        activity.navigate(4);
+        click("后台记录设置");
+        shows("后台受限"); shows("未豁免"); shows("已开启  ›"); shows("应用智能省电");
+        shows("放宽限制可能增加耗电"); shows("最近任务支持加锁");
+        draw("background-guide");
+        assertNull(shadowOf(activity).getNextStartedActivity());
+        click("应用信息");
+        Intent details = shadowOf(activity).getNextStartedActivity();
+        assertEquals(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, details.getAction());
+        assertEquals("package:" + app.getPackageName(), details.getDataString());
+        click("电池优化");
+        assertEquals(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS,
+                shadowOf(activity).getNextStartedActivity().getAction());
+        click("省电模式");
+        assertEquals(Settings.ACTION_BATTERY_SAVER_SETTINGS, shadowOf(activity).getNextStartedActivity().getAction());
+        screen.pause();
+        shadowOf(manager).setBackgroundRestricted(false);
+        shadowOf(power).setIsPowerSaveMode(false);
+        shadowOf(power).setIgnoringBatteryOptimizations(app.getPackageName(), true);
+        screen.resume();
+        shows("未报告后台限制"); shows("已豁免"); shows("已关闭  ›");
+        activity.onBackPressed(); shows("系统通知设置");
+        activity.onBackPressed(); shows("用电趋势");
+        assertFalse(RecorderService.running());
+        assertNull(shadowOf(app).getNextStartedService());
+    }
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-night-xhdpi")
+    public void missingSystemScreensLeaveManualInstructionsOnCompactPhone() throws Exception {
+        ShadowBuild.setBrand("generic");
+        ShadowBuild.setManufacturer("unknown");
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        screen.get().navigate(4);
+        click("后台采样诊断");
+        AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        shows("长按应用图标"); shows("允许后台活动");
+        draw("background-compact");
+        shadowOf(app).checkActivities(true);
+        try {
+            click("电池优化");
+            assertTrue(ShadowToast.getTextOfLatestToast().contains("手机设置中搜索"));
+            assertNull(shadowOf(screen.get()).getNextStartedActivity());
+            shows("长按应用图标");
+            Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    android.net.Uri.parse("package:" + app.getPackageName()));
+            android.content.pm.ResolveInfo handler = new android.content.pm.ResolveInfo();
+            handler.activityInfo = shadowOf(app.getPackageManager()).addActivityIfNotPresent(
+                    new android.content.ComponentName("example.settings", "example.settings.Details"));
+            shadowOf(app.getPackageManager()).addResolveInfoForIntent(details, handler);
+            click("电池优化");
+            assertTrue(details.filterEquals(shadowOf(screen.get()).getNextStartedActivity()));
+        } finally { shadowOf(app).checkActivities(false); }
+    }
+    @Test public void runningRecorderShowsNonBlockingBackgroundHintOnHome() throws Exception {
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        shows("连续记录");
+        assertNull(find(content(), "检查后台设置"));
+        shadowOf(screen.get().getSystemService(PowerManager.class)).setIsPowerSaveMode(true);
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(), 0, 1);
+            shows("省电模式可能延迟采样");
+            assertNull(shadowOf(screen.get()).getNextStartedActivity());
+            click("检查后台设置  ›"); shows("电池优化");
+            screen.get().onBackPressed(); shows("连续记录");
+            assertTrue(RecorderService.running());
+        } finally { service.onDestroy(); }
+    }
     @Test public void freshInstallAndNavigation() throws Exception {
         screen = Robolectric.buildActivity(MainActivity.class).setup();
         shows("74%"); shows("还没有电量曲线");
@@ -354,6 +608,8 @@ public class AndroidTest {
         List<String> permissions = java.util.Arrays.asList(info.requestedPermissions);
         for (String name : new String[]{android.Manifest.permission.MANAGE_EXTERNAL_STORAGE,
                 android.Manifest.permission.READ_EXTERNAL_STORAGE, android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                android.Manifest.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                android.Manifest.permission.SCHEDULE_EXACT_ALARM, android.Manifest.permission.WAKE_LOCK,
                 android.Manifest.permission.QUERY_ALL_PACKAGES}) assertFalse(permissions.contains(name));
         assertEquals(!MainActivity.PREVIEW, app.getResources().getBoolean(R.bool.updates_enabled));
         assertEquals(MainActivity.PREVIEW, app.getPackageName().endsWith(".preview"));
@@ -706,6 +962,7 @@ public class AndroidTest {
         screen = Robolectric.buildActivity(MainActivity.class).setup();
         click("分析"); shows("按日"); click("‹"); shows("25 分钟 来自系统补录");
         shows("30 分钟"); shows("最近采样"); shows("含补录 25 分钟");
+        shows("前台共 30 分钟，其中 5 分钟 未接电且有采样");
         draw("recovery-mixed");
         click("example.video");
         AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
@@ -882,6 +1139,7 @@ public class AndroidTest {
             assertTrue(read().get(oldCount).boundary);
             assertEquals(android.app.Service.START_NOT_STICKY, restarted.onStartCommand(
                     new Intent("com.bjut.batterydiary.STOP"), 0, 4));
+            assertNull(guard());
         } finally { restarted.onDestroy(); }
         RecorderService stopped = Robolectric.buildService(RecorderService.class).create().get();
         try {

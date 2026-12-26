@@ -25,6 +25,16 @@ public class AnalysisTest {
         assertTrue(Double.isNaN(missing.watts()));
         assertTrue(Double.isNaN(missing.celsius()));
     }
+    @Test public void backgroundHintsPreferBrandThenManufacturerAndFinallyAndroidDefaults() {
+        assertTrue(BackgroundGuide.searchTip("HONOR", "unknown").contains("应用启动管理"));
+        assertTrue(BackgroundGuide.searchTip("unknown", "HUAWEI").contains("手动管理"));
+        assertTrue(BackgroundGuide.searchTip(" POCO ", "Xiaomi").contains("无限制"));
+        assertTrue(BackgroundGuide.searchTip("OnePlus", "OPPO").contains("应用耗电管理"));
+        assertTrue(BackgroundGuide.searchTip("realme", "unknown").contains("自启动管理"));
+        assertTrue(BackgroundGuide.searchTip("iQOO", "vivo").contains("后台高耗电"));
+        assertTrue(BackgroundGuide.searchTip("samsung", "unknown").contains("深度休眠"));
+        assertTrue(BackgroundGuide.searchTip("google", "google").contains("应用信息 → 电池"));
+    }
     @Test public void samplesDeduplicateButKeepTransitions() {
         Sample last = point(10, 40, 1, 2000000);
         assertTrue(shouldRecord(null, last));
@@ -32,6 +42,17 @@ public class AnalysisTest {
         assertTrue(shouldRecord(last, point(10, 41, 1, 2050000)));
         assertTrue(shouldRecord(last, point(10, 40, 0, 2000000)));
         assertTrue(shouldRecord(last, point(11, 40, 1, 2000000)));
+    }
+    @Test public void diagnosticsUseMonotonicClocksAndKeepAutomaticReadingAcrossCheckpoints() {
+        SamplingStats stats = new SamplingStats();
+        stats.record(DAY, 2*MINUTE, MINUTE, "定时采样", false);
+        stats.record(DAY + HOUR, 3*MINUTE, 2*MINUTE, "界面切换", true); // Wall clock jumped.
+        assertFalse(stats.summary().contains("最近一次间隔"));
+        stats.record(DAY + HOUR + 17*MINUTE, 20*MINUTE, 7*MINUTE, "界面切换", true);
+        assertTrue(stats.summary().contains("定时采样"));
+        assertTrue(stats.summary().contains("间隔 17 分钟，其中系统深度休眠约 12 分钟"));
+        stats.record(DAY + HOUR + 21*MINUTE, 24*MINUTE, 11*MINUTE, "系统分钟广播", false);
+        assertTrue(stats.summary().contains("间隔 4 分钟，其中系统深度休眠约 0 分钟"));
     }
     @Test public void restartSleepClockReversalAndUnplugBreakHistory() {
         List<Sample> input = Arrays.asList(point(0, 15, 1, 0), point(1, 16, 2, 0),

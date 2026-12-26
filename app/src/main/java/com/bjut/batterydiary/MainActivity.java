@@ -32,11 +32,11 @@ import static com.bjut.batterydiary.Ui.*;
 
 public final class MainActivity extends Activity {
     static final boolean PREVIEW = "preview".equals(BuildConfig.BUILD_TYPE);
-    private static final String[] TITLES = {"电池日记", "用电趋势", "充放电日记", "电池健康", "设置", "用电分析"};
+    private static final String[] TITLES = {"电池日记", "用电趋势", "充放电日记", "电池健康", "设置", "用电分析", "后台记录设置"};
     private static final String[] TABS = {"概览", "趋势", "日记", "健康", "分析"};
     private static final int[] ICONS = {R.drawable.ic_overview, R.drawable.ic_chart,
             R.drawable.ic_journal, R.drawable.ic_health, R.drawable.ic_usage};
-    private static final int SETTINGS = 4;
+    private static final int SETTINGS = 4, BACKGROUND = 6;
     static final int USAGE = 5;
     static final long[] WINDOWS = {6 * Analysis.HOUR, Analysis.DAY, 7 * Analysis.DAY};
     private static final int ALERT_REQUEST = 80, TRACK_REQUEST = 81, UPDATE_REQUEST = 82;
@@ -57,13 +57,14 @@ public final class MainActivity extends Activity {
     private UpdateController updates;
     private DiaryFiles files;
     private UsagePage usage;
-    private int page, previous, request;
+    private int page, previous, guideFrom, request;
     int metric, window = 1, filter, limit = 30;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         if (state != null) {
             page = state.getInt("page"); previous = state.getInt("previous");
+            guideFrom = state.getInt("guideFrom");
             metric = state.getInt("metric"); window = state.getInt("window"); filter = state.getInt("filter");
         }
         ui = new Ui(this);
@@ -106,6 +107,7 @@ public final class MainActivity extends Activity {
         super.onSaveInstanceState(out);
         usage.save(out);
         out.putInt("page", page); out.putInt("previous", previous);
+        out.putInt("guideFrom", guideFrom);
         out.putInt("metric", metric); out.putInt("window", window); out.putInt("filter", filter);
     }
     @Override protected void onStart() {
@@ -113,9 +115,14 @@ public final class MainActivity extends Activity {
         BatteryWidget.refresh(this, null);
         checkpoint();
         journal.listener = journalChanged;
-        reload(false);
+        if (page != BACKGROUND) reload(false);
         handler.postDelayed(liveRefresh, 5000);
         if (!PREVIEW) updates.start();
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        // A settings panel can pause us without stopping the activity.
+        if (page == BACKGROUND) reload(false);
     }
     @Override protected void onStop() {
         if (journal.listener == journalChanged) journal.listener = null;
@@ -139,12 +146,14 @@ public final class MainActivity extends Activity {
         if (!PREVIEW && UpdateJob.enabled(this)) updates.check(false);
     }
     @Override public void onBackPressed() {
-        if (page == SETTINGS) navigate(previous);
+        if (page == BACKGROUND) navigate(guideFrom);
+        else if (page == SETTINGS) navigate(previous);
         else if (page != 0) navigate(0);
         else super.onBackPressed();
     }
     void navigate(int next) {
-        if (next == SETTINGS) previous = page;
+        if (next == BACKGROUND) guideFrom = page;
+        if (next == SETTINGS && page != BACKGROUND) previous = page;
         if (next == USAGE) checkpoint();
         page = next;
         chrome();
@@ -153,14 +162,15 @@ public final class MainActivity extends Activity {
 
     private void chrome() {
         header.removeAllViews();
-        if (page == SETTINGS) header.addView(headerButton(R.drawable.ic_back, "返回", () -> navigate(previous)));
+        boolean subpage = page == SETTINGS || page == BACKGROUND;
+        if (subpage) header.addView(headerButton(R.drawable.ic_back, "返回", this::onBackPressed));
         TextView title = ui.text(page == 0 ? getString(R.string.app_name) : TITLES[page], 25, ui.ink, true);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        if (page == SETTINGS) title.setPadding(ui.dp(12), 0, 0, 0);
+        if (subpage) title.setPadding(ui.dp(12), 0, 0, 0);
         ui.weight(header, title);
-        if (page != SETTINGS) header.addView(headerButton(R.drawable.ic_settings, "设置", () -> navigate(SETTINGS)));
+        if (!subpage) header.addView(headerButton(R.drawable.ic_settings, "设置", () -> navigate(SETTINGS)));
         tabs.removeAllViews();
-        tabs.setVisibility(page == SETTINGS ? View.GONE : View.VISIBLE);
+        tabs.setVisibility(subpage ? View.GONE : View.VISIBLE);
         for (int i = 0; i < TABS.length; i++) {
             int index = i == 4 ? USAGE : i, color = page == index ? ui.green : ui.muted;
             LinearLayout item = ui.column();
@@ -190,10 +200,11 @@ public final class MainActivity extends Activity {
     void reload(boolean resetScroll) {
         int key = ++request;
         if (resetScroll) scroll.scrollTo(0, 0);
-        if (page == SETTINGS) {
+        if (page == SETTINGS || page == BACKGROUND) {
             pages = null;
             body.removeAllViews();
-            settings();
+            if (page == BACKGROUND) new BackgroundGuide(this, ui).render(body);
+            else settings();
             return;
         }
         if (page == USAGE) {
@@ -287,6 +298,9 @@ public final class MainActivity extends Activity {
         }
     }
 
+    void backgroundSettings() { navigate(BACKGROUND); }
+    void samplingDiagnostics() { new BackgroundGuide(this, ui).diagnostics(page != BACKGROUND); }
+
     void controls(LinearLayout parent, int gap) {
         LinearLayout box = ui.card(parent, gap);
         ui.pad(box, 16, 3);
@@ -302,6 +316,26 @@ public final class MainActivity extends Activity {
         if (page == SETTINGS) {
             ui.divider(box);
             actionRow(box, "充电提醒阈值", ui.green, this::chooseTarget);
+            ui.divider(box);
+            boolean enhanced = preferences.getBoolean(CHARGE_GUARD_KEY, false);
+            toggle(box, R.drawable.ic_charge, "充电时加强采样", "连续记录且正在充电时，允许唤醒处理器补采，可能增加耗电",
+                    enhanced, () -> {
+                        preferences.edit().putBoolean(CHARGE_GUARD_KEY, !enhanced).apply();
+                        guardChanged();
+                        reload(false);
+                    });
+            ui.divider(box);
+            actionRow(box, "后台记录设置", ui.green, this::backgroundSettings);
+            ui.divider(box);
+            actionRow(box, "后台采样诊断", ui.green, this::samplingDiagnostics);
+        } else if (running()) {
+            ui.divider(box);
+            LinearLayout hint = ui.row();
+            ui.pad(hint, 0, 14);
+            ui.weight(hint, ui.note(new BackgroundGuide(this, ui).hint()));
+            hint.addView(ui.text("检查后台设置  ›", 14, ui.green, true));
+            ui.action(hint, 0, 10, this::backgroundSettings);
+            ui.add(box, hint, 0);
         }
     }
     private void chooseTarget() {
@@ -373,7 +407,7 @@ public final class MainActivity extends Activity {
         }
         ui.add(body, ui.note("当前版本  " + BuildConfig.VERSION_NAME + (BuildConfig.DEBUG ? "  ·  调试版" : "")), 10);
         controls(body, 18);
-        ui.add(body, ui.note("连续记录会启动前台服务，可从通知栏停止。系统休眠或限制后台运行时可能缺少记录，重启手机后需要重新开启。"), 12);
+        ui.add(body, ui.note("开启后可切换应用或锁屏，无需保留当前页面。可从通知栏停止。系统休眠或限制后台活动时仍可能漏采，重启手机后需重新开启。"), 12);
         LinearLayout data = ui.card(body, 20);
         ui.pad(data, 18, 6);
         actionRow(data, "管理应用统计权限", ui.ink, usage::permission);
@@ -396,7 +430,7 @@ public final class MainActivity extends Activity {
         ui.add(body, ui.note("功率是电池端净电流绝对值与电压的乘积，不等于充电器输出。不同机型的电流方向和精度可能不同，缺少读数时显示“—”。"), 10);
         ui.add(body, ui.note("连续放电至少 10 分钟且电量下降至少 2 个百分点后，根据最近最多 3 小时的耗电速度估算续航。两次采样间隔超过 15 分钟时分段。"), 10);
     }
-    private void actionRow(LinearLayout box, String title, int color, Runnable click) {
+    void actionRow(LinearLayout box, String title, int color, Runnable click) {
         LinearLayout row = ui.row();
         ui.pad(row, 0, 14);
         ui.weight(row, ui.text(title, 15, color, true));

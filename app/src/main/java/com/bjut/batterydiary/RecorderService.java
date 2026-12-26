@@ -1,5 +1,6 @@
 package com.bjut.batterydiary;
 
+import android.app.AlarmManager;
 import android.app.AppOpsManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -11,12 +12,16 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.os.BatteryManager;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
 import android.widget.Toast;
 
-/** An opt-in foreground service. No boot receiver, wake lock, polling alarm or remote endpoint. */
+/** User-started foreground service. Only a live recording owns a timer and a fallback alarm. */
 public final class RecorderService extends Service {
     private static final String CHANNEL = "recording", REMINDER = "charge80";
     private static final String STOP = "com.bjut.batterydiary.STOP";
@@ -24,20 +29,25 @@ public final class RecorderService extends Service {
     private static final int ONGOING = 1, ALERT = 2;
     // Preserve the original preference and channel IDs across upgrades.
     static final String ALERT_KEY = "alert80", TARGET_KEY = "alertTarget", DESIGN_KEY = "design";
+    static final String CHARGE_GUARD_KEY = "chargeSamplingGuard";
     static final int MIN_TARGET = 50, MAX_TARGET = 100;
     private static RecorderService active;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Analysis.Alert latch = new Analysis.Alert();
     private NotificationManager notifications;
     private AppOpsManager appOps;
-    private boolean clearing;
+    private final SamplingStats stats = new SamplingStats();
+    private HandlerThread timer;
+    private Handler worker;
+    private SamplingGuard guard;
+    private boolean stopped, awaitingUnplug;
     private final AppOpsManager.OnOpChangedListener permissionChanged = (op, pkg) -> {
         if (!getPackageName().equals(pkg)) return;
         handler.post(() -> {
-            if (active != this || clearing) return;
+            if (active != this || stopped) return;
             // Even a revoke/regrant between consecutive readings ends this batch.
             Journal.get(this).usagePermissionChanged();
-            captureEnd();
+            sample("授权变化", null, true);
         });
     };
     private Sample last;
@@ -46,9 +56,10 @@ public final class RecorderService extends Service {
     static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences("settings", MODE_PRIVATE);
     }
-    static boolean running() { return active != null; }
+    static boolean running() { return active != null && !active.stopped; }
     static void stopRecording(Context app) {
         prefs(app).edit().remove(RESUMABLE).apply();
+        if (active != null) active.halt(false);
         app.stopService(new Intent(app, RecorderService.class));
     }
     static int alertTarget(Context c) {
@@ -63,24 +74,37 @@ public final class RecorderService extends Service {
     static void alertChanged() {
         if (active != null) {
             active.notifications.cancel(ALERT);
-            active.check(Battery.read(active, active.last == null));
+            active.sample("提醒设置", null, false);
         }
+    }
+    static void guardChanged() {
+        if (active != null) active.sample("采样设置", null, false);
+    }
+    static String diagnostics() {
+        RecorderService service = active;
+        if (service == null || service.stopped) return "连续记录未运行";
+        return service.stats.summary() + "\n系统兜底：" + service.guard.status();
     }
 
     private final BroadcastReceiver changes = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent intent) {
-            check(Battery.from(c, intent, last == null));
-        }
-    };
-    private final BroadcastReceiver screenChanges = new BroadcastReceiver() {
-        @Override public void onReceive(Context c, Intent intent) {
-            check(Battery.read(RecorderService.this, last == null));
+            // Some devices deliver the sticky intent inside registerReceiver. Startup reads it below.
+            if (active != RecorderService.this) return;
+            String action = intent.getAction();
+            String source = Intent.ACTION_BATTERY_CHANGED.equals(action) ? "电池变化"
+                    : Intent.ACTION_TIME_TICK.equals(action) ? "系统分钟广播"
+                    : Intent.ACTION_POWER_CONNECTED.equals(action) ? "接入电源"
+                    : Intent.ACTION_POWER_DISCONNECTED.equals(action) ? "断开电源" : "屏幕状态变化";
+            sample(source, intent, false);
         }
     };
     private final Runnable tick = new Runnable() {
         @Override public void run() {
-            check(Battery.read(RecorderService.this, last == null));
-            handler.postDelayed(this, Analysis.MINUTE);
+            synchronized (RecorderService.this) {
+                if (stopped) return;
+                sample("定时采样", null, false);
+                worker.postDelayed(this, Analysis.MINUTE);
+            }
         }
     };
 
@@ -89,18 +113,34 @@ public final class RecorderService extends Service {
         if ((intent == null ? !prefs(this).getBoolean(RESUMABLE, false) : STOP.equals(intent.getAction()))
                 || Journal.get(this).restoring()) {
             prefs(this).edit().remove(RESUMABLE).apply();
+            if (active == this) halt(false);
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (active == this) return START_STICKY;
+        if (active == this) return stopped ? START_NOT_STICKY : START_STICKY;
         notifications = getSystemService(NotificationManager.class);
         notifications.createNotificationChannel(new NotificationChannel(CHANNEL,
                 "连续记录", NotificationManager.IMPORTANCE_LOW));
         notifications.createNotificationChannel(new NotificationChannel(REMINDER,
                 "充电提醒", NotificationManager.IMPORTANCE_HIGH));
+        IntentFilter events = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+        events.addAction(Intent.ACTION_SCREEN_ON);
+        events.addAction(Intent.ACTION_SCREEN_OFF);
+        events.addAction(Intent.ACTION_USER_PRESENT);
+        events.addAction(Intent.ACTION_TIME_TICK);
+        events.addAction(Intent.ACTION_POWER_CONNECTED);
+        events.addAction(Intent.ACTION_POWER_DISCONNECTED);
         try {
             startForeground(ONGOING, ongoing("正在读取电池信息"));
+            timer = new HandlerThread("battery-sampling");
+            timer.start();
+            worker = new Handler(timer.getLooper());
+            guard = new SamplingGuard(getSystemService(AlarmManager.class), worker,
+                    () -> sample("系统兜底", null, false));
+            registerReceiver(changes, events);
         } catch (RuntimeException e) {
+            if (timer != null) timer.quit();
+            stopForeground(STOP_FOREGROUND_REMOVE);
             prefs(this).edit().remove(RESUMABLE).apply();
             Toast.makeText(this, "系统未允许启动连续记录", Toast.LENGTH_LONG).show();
             stopSelf();
@@ -114,12 +154,8 @@ public final class RecorderService extends Service {
         } catch (RuntimeException unsupported) {
             appOps = null; // Permission is also checked on each unlocked sample.
         }
-        registerReceiver(changes, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        IntentFilter display = new IntentFilter(Intent.ACTION_SCREEN_ON);
-        display.addAction(Intent.ACTION_SCREEN_OFF);
-        display.addAction(Intent.ACTION_USER_PRESENT);
-        registerReceiver(screenChanges, display);
-        tick.run();
+        sample(intent == null ? "系统重建" : "开启记录", null, false);
+        worker.postDelayed(tick, Analysis.MINUTE);
         notifyView();
         return START_STICKY;
     }
@@ -138,17 +174,52 @@ public final class RecorderService extends Service {
                 .addAction(new Notification.Action.Builder(null, "停止记录", stop).build()).build();
     }
 
-    private void check(Battery battery) {
-        if (battery == null || clearing) return;
-        Sample s = battery.value;
-        if (Analysis.shouldRecord(last, s)) {
-            if (!s.plugged() && last != null && last.plugged()) notifications.cancel(ALERT);
-            Journal.get(this).add(s);
-            last = s;
-            BatteryWidget.refresh(this, battery);
+    // Timers run independently of UI rendering. Serialize them with broadcasts, checkpoints and
+    // stop/clear so that the journal FIFO never receives a stale sample after a clear.
+    private synchronized void sample(String source, Intent event, boolean checkpoint) {
+        if (stopped) return;
+        String action = event == null ? null : event.getAction();
+        if (Intent.ACTION_TIME_TICK.equals(action) && !stats.due(SystemClock.elapsedRealtime())) return;
+        // The sticky battery intent may still say "charging" immediately after unplugging.
+        if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) awaitingUnplug = true;
+        if (Intent.ACTION_POWER_CONNECTED.equals(action)) awaitingUnplug = false;
+        Battery battery = readBattery(Intent.ACTION_BATTERY_CHANGED.equals(action) ? event : null);
+        if (battery == null) {
+            stats.invalid++;
+            guard.arm(false, false);
+            return;
         }
+        Sample s = battery.value;
+        if (!s.plugged()) awaitingUnplug = false; // The sticky state caught up.
+        boolean recorded = checkpoint ? last == null || s.time > last.time : Analysis.shouldRecord(last, s);
+        if (recorded) {
+            stats.record(s.time, SystemClock.elapsedRealtime(), SystemClock.uptimeMillis(), source, checkpoint);
+            Journal.get(this).add(s, stats);
+            last = s;
+        }
+        boolean mayWake = !awaitingUnplug && s.plugged() && s.level < 100
+                && battery.status == BatteryManager.BATTERY_STATUS_CHARGING
+                && prefs(this).getBoolean(CHARGE_GUARD_KEY, false);
+        guard.arm(mayWake, recorded);
+        handler.post(() -> publish(battery, recorded));
+    }
+
+    private Battery readBattery(Intent event) {
+        try {
+            return event == null ? Battery.read(this, last == null) : Battery.from(this, event, last == null);
+        } catch (RuntimeException unavailable) {
+            Log.w(SamplingGuard.TAG, "Battery read failed", unavailable);
+            return null;
+        }
+    }
+
+    private void publish(Battery battery, boolean recorded) {
+        if (stopped) return;
+        Sample s = battery.value;
+        if (recorded) BatteryWidget.refresh(this, battery);
         String label = s.level + "%  ·  " + battery.state();
         if (!label.equals(shown)) {
+            if (!s.plugged()) notifications.cancel(ALERT);
             notifications.notify(ONGOING, ongoing(label));
             shown = label;
         }
@@ -166,34 +237,33 @@ public final class RecorderService extends Service {
         if (listener != null) listener.run();
     }
     static void clearHistory(Context app) {
-        if (active != null) active.clearing = true;
+        if (active != null) active.halt(true);
         stopRecording(app);
         Journal.get(app).clear();
     }
     static void checkpoint() {
-        if (active != null && !active.clearing) active.captureEnd();
+        if (active != null) active.sample("界面切换", null, true);
     }
-    private void captureEnd() {
-        Battery b = Battery.read(this, last == null);
-        if (b != null && (last == null || b.value.time > last.time)) {
-            last = b.value;
-            Journal.get(this).add(last);
+    private synchronized void halt(boolean discard) {
+        if (stopped) return;
+        stopped = true;
+        guard.cancel();
+        timer.quit();
+        if (!discard) {
+            Battery b = readBattery(null);
+            if (b != null && (last == null || b.value.time > last.time)) Journal.get(this).add(b.value, stats);
+            Journal.get(this).finishUsage();
         }
     }
     @Override public void onDestroy() {
         if (active == this) {
-            if (!clearing) {
-                captureEnd();
-                Journal.get(this).finishUsage();
-            }
+            halt(false);
             active = null;
             if (appOps != null) {
                 try { appOps.stopWatchingMode(permissionChanged); }
                 catch (RuntimeException unsupported) { /* Nothing else to unregister for this op. */ }
             }
-            unregisterReceiver(screenChanges);
             unregisterReceiver(changes);
-            handler.removeCallbacks(tick);
             notifications.cancel(ALERT);
             stopForeground(STOP_FOREGROUND_REMOVE);
         }

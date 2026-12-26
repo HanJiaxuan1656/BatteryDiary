@@ -127,11 +127,12 @@ final class UsagePage {
         if (report.longGaps > 0) {
             String pattern = period == DAY ? "HH:mm" : "M/d HH:mm";
             ui.add(body, ui.note(gapNote(report) + "最近一次：" + date(report.lastGapStart, pattern)
-                    + " – " + date(report.lastGapEnd, pattern) + "。"), 4);
+                    + " – " + date(report.lastGapEnd, pattern) + "，" + report.lastGapFromLevel + "% → "
+                    + report.lastGapToLevel + "%。"), 4);
             if (report.pendingGaps > 0 && UsageCapture.allowed(app)) {
                 ui.add(body, button("补录缺失时长", 15, () -> confirmRecovery(report)), 4);
             }
-            ui.add(body, button("如何减少采样中断？", 14, this::backgroundHelp), 0);
+            ui.add(body, button("如何减少采样中断？", 14, app::backgroundSettings), 0);
         }
     }
     private void confirmRecovery(UsageReport report) {
@@ -146,15 +147,6 @@ final class UsagePage {
                             Toast.makeText(app, message, Toast.LENGTH_LONG).show();
                             app.reload(false);
                         })).show();
-    }
-    private void backgroundHelp() {
-        new AlertDialog.Builder(app).setTitle("减少采样中断")
-                .setMessage("开关开启只表示记录服务正在运行。系统休眠或限制后台活动时，采样可能暂停。\n\n请在系统的应用耗电或启动管理中允许电池日记在后台运行。荣耀手机可在“应用启动管理”中改为手动管理并允许后台活动。")
-                .setNegativeButton("关闭", null).setPositiveButton("应用信息", (d, i) -> {
-                    try { app.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                            Uri.parse("package:" + app.getPackageName()))); }
-                    catch (ActivityNotFoundException | SecurityException e) { unavailable(); }
-                }).show();
     }
     private void dailyCard(LinearLayout body, UsageReport report, DailyReport daily) {
         Totals t = report.total;
@@ -173,8 +165,9 @@ final class UsagePage {
         if (change != null) ui.add(box, ui.text(change, 14, ui.green, true), 12);
         App top = daily.leadingApp;
         if (top != null) {
-            ui.add(box, ui.text("已识别的应用中，“" + top.label + "”在前台时整机掉电最多：未接电使用 "
-                    + time(top.measuredDischarge()) + "，约掉电 " + pct(top.drop) + "。", 14, ui.ink, false), 10);
+            ui.add(box, ui.text("已识别的应用中，“" + top.label + "”在前台时整机掉电最多。前台共 "
+                    + time(top.used) + "，其中 " + time(top.measuredDischarge())
+                    + " 未接电且有采样，这段时间整机约掉电 " + pct(top.drop) + "。", 14, ui.ink, false), 10);
         }
         if (!Double.isFinite(t.litRate()) || !Double.isFinite(t.offRate())) {
             String missing = !Double.isFinite(t.litRate()) ? "亮屏不足 10 分钟" : "";

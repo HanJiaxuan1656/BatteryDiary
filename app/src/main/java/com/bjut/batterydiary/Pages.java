@@ -192,9 +192,13 @@ final class Pages {
         List<Session> history = sessions(rows, running, now);
         int count = 0;
         String previous = "";
+        Sample newer = null;
         for (Session s : history) {
             boolean plugged = s.first.plugged();
-            if (app.filter == 1 && !plugged || app.filter == 2 && plugged) continue;
+            if (app.filter == 1 && !plugged || app.filter == 2 && plugged) {
+                newer = null; // Never report a gap across a hidden session.
+                continue;
+            }
             if (++count > app.limit) {
                 TextView more = ui.text("显示更多记录", 14, ui.green, true);
                 more.setGravity(Gravity.CENTER); ui.pad(more, 0, 15);
@@ -202,6 +206,11 @@ final class Pages {
                 ui.add(body, more, 12);
                 break;
             }
+            if (newer != null && gap(s.last, newer)) {
+                ui.add(body, ui.note("采样中断 " + time(newer.time - s.last.time) + "  ·  "
+                        + s.last.level + "% → " + newer.level + "%，" + netChange(s.last.level - newer.level)), 10);
+            }
+            newer = s.first;
             String day = date(s.first.time, "M 月 d 日   E");
             if (!day.equals(previous)) ui.add(body, ui.text(day, 14, ui.muted, true), 20);
             previous = day;

@@ -166,12 +166,13 @@ final class Ui {
         double value = report.coverage();
         return value < 100 && value >= 99.95 ? ">99.9%" : pct(value);
     }
-    static String gapNote(UsageReport report) {
-        int drop = report.gapNetDrop;
-        String change = drop == 0 ? "电量净变化为零"
+    static String netChange(int drop) {
+        return drop == 0 ? "电量净变化为零"
                 : (drop > 0 ? "净降 " : "净升 ") + Math.abs(drop) + " 个百分点";
+    }
+    static String gapNote(UsageReport report) {
         return report.longGaps + " 段采样间隔超过 15 分钟，共 " + time(report.gapDuration)
-                + "。首尾合计" + change + "，未计入掉电。";
+                + "。首尾合计" + netChange(report.gapNetDrop) + "，未计入掉电。";
     }
     static String recoveryNote(UsageReport.Totals t) {
         return "解锁亮屏中有 " + time(t.recovered) + " 来自系统补录，只计时长，不估算掉电。";

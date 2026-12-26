@@ -157,6 +157,7 @@ final class UsageReport {
     long identified;
     double attributed;
     int longGaps, gapNetDrop, pendingGaps;
+    int lastGapFromLevel, lastGapToLevel;
     long gapDuration, lastGapStart, lastGapEnd, lastSample;
 
     double coverage() {
@@ -218,6 +219,8 @@ final class UsageReport {
                 gapDuration += end - start;
                 lastGapStart = start;
                 lastGapEnd = end;
+                lastGapFromLevel = a.level;
+                lastGapToLevel = b.level;
             }
             if (gap || a.boundary || a.screen != Sample.UNLOCKED) session = start;
             highWater = end;
