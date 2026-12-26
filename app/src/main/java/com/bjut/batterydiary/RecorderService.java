@@ -80,7 +80,7 @@ public final class RecorderService extends Service {
     };
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
-        if (intent == null || STOP.equals(intent.getAction())) {
+        if (intent == null || STOP.equals(intent.getAction()) || Journal.get(this).restoring()) {
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -135,6 +135,7 @@ public final class RecorderService extends Service {
             if (!s.plugged() && last != null && last.plugged()) notifications.cancel(ALERT);
             Journal.get(this).add(s);
             last = s;
+            BatteryWidget.refresh(this, battery);
         }
         String label = s.level + "%  ·  " + battery.state();
         if (!label.equals(shown)) {

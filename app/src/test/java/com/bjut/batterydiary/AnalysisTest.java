@@ -76,6 +76,21 @@ public class AnalysisTest {
         Capacity c = new Capacity(data);
         assertEquals(10, c.count);
         assertEquals(4225, c.mah, .01);
+        assertEquals(16, c.estimates.size());
+        assertEquals(4800, c.estimates.get(0).value(0), .01);
+        assertEquals(95.5, c.estimates.get(1).value(5000), .01);
+        assertEquals(c.mah, c.estimates.get(15).mah, 0);
+    }
+    @Test public void historyOmitsPartialAndInvalidChargesAndUsesCompletionTime() {
+        List<Session> data = Arrays.asList(new Session(charge(10, 30, 20, 950000).samples, true),
+                charge(10, 30, 17, 940000), charge(10, 20, 16, 470000), charge(10, 30, 15, 980000),
+                charge(10, 30, 12, 960000), charge(10, 30, 10, 920000));
+        Capacity c = new Capacity(data);
+        assertEquals(2, c.estimates.size());
+        assertEquals(15*MINUTE, c.estimates.get(0).time);
+        assertEquals(4800, c.estimates.get(0).mah, 0);
+        assertEquals(17*MINUTE, c.estimates.get(1).time);
+        assertEquals(4750, c.mah, 0);
     }
     @Test public void predictsOnlyWithMeaningfulRecentDischarge() {
         Sample a = point(0, 90, 0, 0), b = point(12, 87, 0, 0);

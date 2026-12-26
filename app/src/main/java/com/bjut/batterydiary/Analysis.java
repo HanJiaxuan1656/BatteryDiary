@@ -66,21 +66,36 @@ final class Analysis {
         return result;
     }
 
+    static final class Estimate {
+        final long time;
+        final double mah;
+        Estimate(long time, double mah) { this.time = time; this.mah = mah; }
+        double value(int design) { return design > 0 ? mah * 100 / design : mah; }
+    }
+
     static final class Capacity {
         final int count;
         final double mah;
+        final List<Estimate> estimates = new ArrayList<>();
 
         Capacity(List<Session> history) {
-            List<Double> values = new ArrayList<>();
-            for (Session s : history) {
+            // Oldest first. Each point uses only the valid sessions known at that time.
+            List<Double> window = new ArrayList<>(10);
+            for (int i = history.size()-1; i >= 0; i--) {
+                Session s = history.get(i);
                 double value = s.fullCapacity();
-                if (Double.isFinite(value)) values.add(value);
-                if (values.size() == 10) break;
+                if (!Double.isFinite(value)) continue;
+                if (window.size() == 10) window.remove(0);
+                window.add(value);
+                int size = window.size();
+                if (size < MIN_SESSIONS) continue;
+                List<Double> sorted = new ArrayList<>(window);
+                Collections.sort(sorted);
+                double median = (sorted.get((size-1)/2) + sorted.get(size/2)) / 2;
+                estimates.add(new Estimate(s.last.time, median));
             }
-            count = values.size();
-            Collections.sort(values);
-            mah = count < MIN_SESSIONS ? Double.NaN
-                    : (values.get((count - 1) / 2) + values.get(count / 2)) / 2;
+            count = window.size();
+            mah = estimates.isEmpty() ? Double.NaN : estimates.get(estimates.size()-1).mah;
         }
 
         double percent(int designMah) {

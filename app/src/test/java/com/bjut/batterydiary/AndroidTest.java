@@ -6,6 +6,7 @@ import android.app.AppOpsManager;
 import android.app.KeyguardManager;
 import android.app.usage.UsageEvents;
 import android.app.usage.UsageStatsManager;
+import android.appwidget.AppWidgetManager;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.database.sqlite.SQLiteDatabase;
@@ -17,6 +18,7 @@ import android.app.NotificationManager;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.drawable.BitmapDrawable;
 import android.os.BatteryManager;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -24,6 +26,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.NumberPicker;
+import android.widget.LinearLayout;
 import android.widget.Switch;
 import android.widget.TextView;
 import org.junit.After;
@@ -144,6 +147,42 @@ public class AndroidTest {
         shadowOf(app.getSystemService(BatteryManager.class)).setLongProperty(BATTERY_PROPERTY_CURRENT_NOW, Long.MIN_VALUE);
         assertTrue(Double.isNaN(Battery.from(app, reading(50,0), false).value.watts()));
     }
+    @Test public void widgetUpdatesWithoutRecordingAndOpensOverview() throws Exception {
+        org.robolectric.shadows.ShadowAppWidgetManager widgets = shadowOf(AppWidgetManager.getInstance(app));
+        int id = widgets.createWidget(BatteryWidget.class, R.layout.battery_widget);
+        View host = widgets.getViewFor(id);
+        assertNotNull(find(host, "74%  ·  31.2°C"));
+        assertNotNull(find(host, "放电中"));
+        int dp = (int)app.getResources().getDisplayMetrics().density;
+        host.measure(View.MeasureSpec.makeMeasureSpec(180*dp, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(74*dp, View.MeasureSpec.EXACTLY));
+        host.layout(0, 0, 180*dp, 74*dp);
+        draw("widget", host);
+        Intent now = reading(89, 1);
+        now.removeExtra(EXTRA_TEMPERATURE);
+        app.sendStickyBroadcast(now);
+        assertTrue(host.findViewById(R.id.widget_refresh).performClick());
+        await(() -> find(widgets.getViewFor(id), "89%", true) != null);
+        assertNotNull(find(widgets.getViewFor(id), "充电中"));
+        assertTrue(widgets.getViewFor(id).findViewById(R.id.widget_open).performClick());
+        Intent open = shadowOf(app).getNextStartedActivity();
+        assertEquals(BatteryWidget.OPEN, open.getAction());
+        assertEquals(MainActivity.class.getName(), open.getComponent().getClassName());
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("健康"); shows("电池容量");
+        screen.get().onNewIntent(open);
+        shows("89%");
+        assertFalse(RecorderService.running());
+        assertTrue(read().isEmpty());
+    }
+    @Test public void unavailableWidgetClearsStaleReadings() {
+        View view = BatteryWidget.views(app, Battery.read(app, false)).apply(app, new LinearLayout(app));
+        assertNotNull(find(view, "放电中"));
+        BatteryWidget.views(app, null).reapply(app, view);
+        assertNotNull(find(view, "读数暂不可用"));
+        assertNull(find(view, "放电中"));
+        assertNotNull(find(view, app.getString(R.string.widget_hint)));
+    }
     @Test public void localDataSurvivesReopenAndClears() throws Exception {
         journal.add(Battery.from(app, reading(52, 1), true).value);
         assertEquals(1, read().size());
@@ -154,6 +193,120 @@ public class AndroidTest {
         assertEquals(3520000, saved.microampHours);
         journal.clear();
         assertTrue(read().isEmpty());
+    }
+    @Test public void failedRestoreRollsBackBothTablesThenValidRestoreReplacesThem() throws Exception {
+        long now = System.currentTimeMillis();
+        journal.add(new Sample(now-120000, 81, 0, 310, 3900, 30, 3000000, true, Sample.UNLOCKED));
+        assertEquals(1, read().size());
+        SQLiteDatabase db = journal.getWritableDatabase();
+        db.execSQL("INSERT INTO foreground VALUES(?,?,?)", new Object[]{now-120000, now-60000, "example.old"});
+        AtomicReference<DiaryArchive> saved = new AtomicReference<>();
+        journal.snapshot(true, saved::set);
+        await(() -> saved.get() != null);
+        assertEquals("example.old", saved.get().spans.get(0).pkg);
+        db.execSQL("UPDATE reading SET level=45");
+        db.execSQL("UPDATE foreground SET pkg='example.current'");
+        db.execSQL("CREATE TRIGGER fail BEFORE INSERT ON foreground BEGIN SELECT RAISE(ABORT, 'test'); END");
+        AtomicReference<Boolean> result = new AtomicReference<>();
+        journal.restore(saved.get(), result::set);
+        await(() -> result.get() != null);
+        assertFalse(result.get());
+        assertFalse(journal.restoring());
+        assertEquals(45, read().get(0).level);
+        assertEquals("example.current", db.compileStatement("SELECT pkg FROM foreground").simpleQueryForString());
+        db.execSQL("DROP TRIGGER fail");
+        result.set(null);
+        journal.restore(saved.get(), result::set);
+        await(() -> result.get() != null);
+        assertTrue(result.get());
+        assertEquals(81, read().get(0).level);
+        assertEquals("example.old", db.compileStatement("SELECT pkg FROM foreground").simpleQueryForString());
+    }
+    @Test public void restoreAndRecorderAreMutuallyExclusive() throws Exception {
+        Sample row = Battery.from(app, reading(56, 0), true).value;
+        DiaryArchive archive = new DiaryArchive(row.time, java.util.Collections.singletonList(row),
+                java.util.Collections.emptyList());
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            AtomicReference<Boolean> result = new AtomicReference<>();
+            journal.restore(archive, result::set);
+            assertTrue(journal.restoring());
+            AtomicReference<Boolean> duplicate = new AtomicReference<>();
+            journal.restore(archive, duplicate::set);
+            assertEquals(Boolean.FALSE, duplicate.get());
+            service.onStartCommand(new Intent(), 0, 1);
+            assertFalse(RecorderService.running());
+            await(() -> result.get() != null);
+            assertTrue(result.get());
+            assertFalse(journal.restoring());
+            assertEquals(56, read().get(0).level);
+            service.onStartCommand(new Intent(), 0, 2);
+            assertTrue(RecorderService.running());
+            journal.restore(archive, result::set);
+            assertEquals(Boolean.FALSE, result.get());
+        } finally { service.onDestroy(); }
+        read();
+    }
+    @Test public void filePickerAndCancelledValidationDoNotReplaceHistory() throws Exception {
+        Sample s = Battery.from(app, reading(67, 0), true).value;
+        journal.add(s);
+        read();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        screen.get().navigate(4); click("导出与备份");
+        shadowOf(ShadowAlertDialog.getLatestAlertDialog()).clickOnItem(0);
+        AlertDialog explain = ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(shadowOf(explain).getMessage().toString().contains("不含应用包名"));
+        explain.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        Intent create = shadowOf(app).getNextStartedActivity();
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, create.getAction());
+        assertEquals("text/csv", create.getType());
+        assertTrue(create.getStringExtra(Intent.EXTRA_TITLE).endsWith(".csv"));
+        android.net.Uri uri = android.net.Uri.parse("content://documents/history");
+        Intent picked = new Intent().setData(uri);
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        new DiaryArchive(s.time, java.util.Collections.singletonList(s), java.util.Collections.emptyList()).write(bytes);
+        shadowOf(app.getContentResolver()).registerInputStream(uri, new java.io.ByteArrayInputStream(bytes.toByteArray()));
+        screen.get().onActivityResult(DiaryFiles.RESTORE, -1, picked);
+        AlertDialog check = ShadowAlertDialog.getLatestAlertDialog();
+        check.cancel();
+        java.io.ByteArrayOutputStream csv = new java.io.ByteArrayOutputStream();
+        shadowOf(app.getContentResolver()).registerOutputStream(uri, csv);
+        screen.get().onActivityResult(DiaryFiles.CSV, -1, picked);
+        await(() -> !ShadowAlertDialog.getLatestAlertDialog().isShowing());
+        assertTrue(csv.toString("UTF-8").contains("Z,67,0,31.2,"));
+        assertEquals(67, read().get(0).level);
+    }
+    @Test public void backupRequiresExplicitConfirmationAndRestoresOnlyValidatedBytes() throws Exception {
+        journal.add(Battery.from(app, reading(64, 0), true).value);
+        read();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        screen.get().navigate(4); click("导出与备份");
+        AlertDialog menu = ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(menu.isShowing());
+        menu.dismiss();
+        android.net.Uri uri = android.net.Uri.parse("content://documents/diary.bdj");
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        shadowOf(app.getContentResolver()).registerOutputStream(uri, bytes);
+        Intent picked = new Intent().setData(uri);
+        screen.get().onActivityResult(DiaryFiles.BACKUP, -1, picked);
+        await(() -> !ShadowAlertDialog.getLatestAlertDialog().isShowing());
+        assertTrue(bytes.size() > 0);
+        journal.clear();
+        journal.add(Battery.from(app, reading(32, 0), true).value);
+        read();
+        for (int choice : new int[]{AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_POSITIVE}) {
+            shadowOf(app.getContentResolver()).registerInputStream(uri, new java.io.ByteArrayInputStream(bytes.toByteArray()));
+            screen.get().onActivityResult(DiaryFiles.RESTORE, -1, picked);
+            await(() -> "替换当前日记？".contentEquals(shadowOf(ShadowAlertDialog.getLatestAlertDialog()).getTitle()));
+            assertEquals(32, read().get(0).level);
+            AlertDialog confirm = ShadowAlertDialog.getLatestAlertDialog();
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(80));
+            draw("restore", confirm.getWindow().getDecorView());
+            confirm.getButton(choice).performClick();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(choice == AlertDialog.BUTTON_POSITIVE ? 64 : 32, read().get(0).level);
+        }
     }
     @Test public void serviceRecordsTransitionsAndAlerts() throws Exception {
         RecorderService.prefs(app).edit().putBoolean(RecorderService.ALERT_KEY, true).commit();
@@ -197,6 +350,9 @@ public class AndroidTest {
         PackageInfo info = app.getPackageManager().getPackageInfo(app.getPackageName(),
                 android.content.pm.PackageManager.GET_PERMISSIONS);
         List<String> permissions = java.util.Arrays.asList(info.requestedPermissions);
+        for (String name : new String[]{android.Manifest.permission.MANAGE_EXTERNAL_STORAGE,
+                android.Manifest.permission.READ_EXTERNAL_STORAGE, android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                android.Manifest.permission.QUERY_ALL_PACKAGES}) assertFalse(permissions.contains(name));
         assertEquals(!MainActivity.PREVIEW, app.getResources().getBoolean(R.bool.updates_enabled));
         assertEquals(MainActivity.PREVIEW, app.getPackageName().endsWith(".preview"));
         for (String name : new String[]{android.Manifest.permission.INTERNET,
@@ -372,7 +528,31 @@ public class AndroidTest {
         click("趋势"); shows("有效采样"); click("6 小时"); await(() -> find(content(), "6 小时").isSelected()); shows("301"); draw("chart");
         click("日记"); shows("放电  88%"); draw("diary");
         click("接电"); await(() -> find(content(), "放电  88%") == null);
-        click("健康"); shows("96.0%"); shows("4800 mAh"); draw("capacity");
+        click("健康"); shows("96.0%"); shows("4800 mAh"); shows("已得到首个估算值"); draw("capacity");
+    }
+
+    @Test public void healthChartReadsHistoricalPointsWithAndWithoutDesign() throws Exception {
+        long now = System.currentTimeMillis();
+        int[] values = {4830, 4810, 4850, 4770, 4750, 4780, 4800, 4740, 4770, 4750, 4710, 4730};
+        for (int i=0; i<values.length; ++i) {
+            long start = now - (values.length-i)*Analysis.DAY;
+            journal.add(new Sample(start, 25, 1, 310, 3900, 2000000, 1000000, true));
+            journal.add(new Sample(start+15*Analysis.MINUTE, 55, 1, 320, 4000, 2000000, 1000000+300*values[i], false));
+        }
+        read();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("健康"); shows("满充容量趋势");
+        draw("capacity-history");
+        RecorderService.prefs(app).edit().putInt(RecorderService.DESIGN_KEY, 5000).commit();
+        screen.get().reload(true);
+        shows("健康度趋势"); draw("health-history");
+        ViewGroup card = (ViewGroup) find(content(), "健康度趋势").getParent();
+        HealthChart chart = (HealthChart) card.getChildAt(1);
+        assertTrue(chart.getContentDescription().toString().contains("4760 mAh"));
+        chart.onTouchEvent(MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 0, 10, 0));
+        assertTrue(chart.getContentDescription().toString().contains("96.6%"));
+        chart.onTouchEvent(MotionEvent.obtain(0, 1, MotionEvent.ACTION_UP, chart.getWidth(), 10, 0));
+        assertTrue(chart.getContentDescription().toString().contains("95.2%"));
     }
 
     private void usageAccess(boolean grant) {
@@ -384,7 +564,7 @@ public class AndroidTest {
         AtomicReference<UsageReport> result = new AtomicReference<>();
         UsageReport.Range r = new UsageReport.Range(null, UsageReport.MONTH,
                 System.currentTimeMillis(), ZoneId.systemDefault());
-        journal.usage(r, (data, unavailable) -> result.set(data));
+        journal.usage(r, (data, daily, unavailable) -> result.set(data));
         await(() -> result.get() != null);
         return result.get();
     }
@@ -395,6 +575,55 @@ public class AndroidTest {
         info.applicationInfo.packageName = pkg;
         info.applicationInfo.nonLocalizedLabel = name;
         shadowOf(app.getPackageManager()).installPackage(info);
+    }
+    private void dailyScreen(String filename) throws Exception {
+        usageAccess(true);
+        fakeApp("example.reader", "阅读器");
+        shadowOf(app.getPackageManager()).setApplicationIcon("example.reader", app.getDrawable(R.mipmap.ic_launcher));
+        long yesterday = 0;
+        for (int days=5; days>=1; days--) {
+            yesterday = LocalDate.now().minusDays(days).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+            int level = 99;
+            for (int i=0; i<=92; i++) {
+                boolean lit = i>=32 && i<40 || i>=48 && i<56;
+                journal.add(new Sample(yesterday+i*15*Analysis.MINUTE, level, 0, 310, 3900, -1000000,
+                        3500000, i==0, lit ? Sample.UNLOCKED : Sample.OFF));
+                level -= lit ? (days==1 ? 3 : 2) : (i%8==0 ? 1 : 0);
+            }
+        }
+        read();
+        SQLiteDatabase db = journal.getWritableDatabase();
+        db.execSQL("INSERT INTO foreground VALUES(?,?,?)", new Object[]{yesterday+8*Analysis.HOUR,
+                yesterday+10*Analysis.HOUR, "example.reader"});
+        db.execSQL("INSERT INTO foreground VALUES(?,?,?)", new Object[]{yesterday+12*Analysis.HOUR,
+                yesterday+13*Analysis.HOUR, "missing.app"});
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("分析"); shows("按日"); click("‹");
+        shows("每日电池报告"); shows("阅读器”在前台时整机掉电最多"); shows("多掉 4.0 个百分点");
+        shows("8.0%/h"); shows("12.0%/h"); shows("前 7 天");
+        View name = find(content(), "阅读器", true);
+        ViewGroup row = (ViewGroup) name.getParent().getParent();
+        TextView icon = (TextView) row.getChildAt(0);
+        await(() -> icon.getBackground() instanceof BitmapDrawable);
+        Bitmap image = ((BitmapDrawable)icon.getBackground()).getBitmap();
+        assertEquals(new Ui(app).dp(38), image.getWidth());
+        assertEquals("", icon.getText().toString());
+        View missing = find(content(), "missing.app", true);
+        TextView fallback = (TextView) ((ViewGroup)missing.getParent().getParent()).getChildAt(0);
+        assertEquals("m", fallback.getText().toString());
+        draw(filename);
+        View body = (View) find(content(), "前台期间掉电排行").getParent();
+        ((View)body.getParent()).scrollTo(0, body.getHeight());
+        draw(filename+"-icons");
+        click("按周"); shows("每日明细");
+        assertNull(find(content(), "每日电池报告"));
+    }
+    @Test public void dailyReportAndAppIconFallback() throws Exception {
+        dailyScreen("daily");
+    }
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-night-xhdpi")
+    public void compactDailyReportInDarkMode() throws Exception {
+        dailyScreen("daily-small-dark");
     }
     @Test public void screenStateAndPermissionAreIndependent() throws Exception {
         usageAccess(false);
@@ -457,7 +686,7 @@ public class AndroidTest {
         AtomicReference<UsageReport> saved = new AtomicReference<>();
         UsageReport.Range day = new UsageReport.Range(LocalDate.now().minusDays(1), UsageReport.DAY,
                 System.currentTimeMillis(), ZoneId.systemDefault());
-        journal.usage(day, (data, unavailable) -> saved.set(data));
+        journal.usage(day, (data, daily, unavailable) -> saved.set(data));
         await(() -> saved.get() != null);
         UsageReport r = saved.get();
         assertEquals(110*min, r.total.unlocked);

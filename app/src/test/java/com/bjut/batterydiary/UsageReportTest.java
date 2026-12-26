@@ -180,6 +180,43 @@ public class UsageReportTest {
         assertEquals(7 * Analysis.HOUR, day.lastNight().to - day.lastNight().from);
         assertEquals((7 * 24 - 1) * Analysis.HOUR, day.to - day.recentDays(7).from);
         assertEquals(dst.minusDays(29), day.recentDays(30).first);
+        Range after = new Range(dst.plusDays(1), DAY, day.to + Analysis.HOUR, ny);
+        assertEquals(after.from, after.previousWeek().to);
+        assertEquals(167 * Analysis.HOUR, after.from - after.previousWeek().from);
+        assertEquals(dst, after.previousWeek().last);
+    }
+    @Test public void dailyBaselineExcludesSelectedDayAndOlderDaysAndWeightsValidTime() {
+        List<Sample> rows = new ArrayList<>();
+        for (int ago : new int[]{8, 7, 5, 3, 2, 1, 0}) {
+            long start = NINE - ago*Analysis.DAY;
+            int minutes = ago == 2 ? 5 : ago == 5 ? 15 : 10;
+            rows.add(s(start, 90, Sample.UNLOCKED, ago == 1 ? 1 : 0, true));
+            int loss = ago == 7 || ago == 3 ? 1 : ago == 5 ? 3 : 9;
+            rows.add(on(start + minutes*MINUTE, 90-loss));
+            long night = start + Analysis.HOUR;
+            for (int i=0; i<=4; i++) rows.add(s(night+i*15*MINUTE, 80-i/4, Sample.OFF, 0, i==0));
+        }
+        UsageReport day = report(rows, new Span(NINE, NINE+10*MINUTE, "app"));
+        DailyReport report = new DailyReport(day, rows);
+        assertEquals(5d*60/35, report.previousLit, .001);
+        assertEquals(1, report.previousOff, .001);
+        assertEquals(54, day.total.litRate(), .001);
+        assertSame(day.apps.get(0), report.leadingApp);
+    }
+    @Test public void dailyReportDoesNotRankPluggedUseOrFillIncompleteBaseline() {
+        List<Sample> rows = new ArrayList<>();
+        for (int ago = 2; ago >= 0; ago--) {
+            long start = NINE - ago*Analysis.DAY;
+            rows.add(s(start, 75, Sample.UNLOCKED, ago == 0 ? 1 : 0, true));
+            rows.add(on(start + 15*MINUTE, 73));
+            rows.add(on(start + 60*MINUTE, 65));
+        }
+        UsageReport day = report(rows, new Span(NINE, NINE+60*MINUTE, "app"));
+        DailyReport report = new DailyReport(day, rows);
+        assertNull(report.leadingApp);
+        assertEquals(1, day.longGaps);
+        assertTrue(Double.isNaN(report.previousLit));
+        assertTrue(Double.isNaN(report.previousOff));
     }
     @Test public void aBriefSwitchAtAnIntegerDropDoesNotTakeTheWholePercent() {
         List<Sample> samples = Arrays.asList(on(NINE, 80), on(NINE+MINUTE, 80),

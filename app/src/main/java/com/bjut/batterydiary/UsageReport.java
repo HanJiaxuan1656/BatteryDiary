@@ -19,10 +19,11 @@ final class UsageReport {
     static final class Range {
         final ZoneId zone;
         final LocalDate first, last;
-        final boolean clipped;
+        final boolean clipped, daily;
         final long from, to;
         Range(LocalDate selected, int period, long now, ZoneId zone) {
             this.zone = zone;
+            daily = period == DAY;
             LocalDate today = day(now), oldest = today.minusDays(29);
             if (selected == null || selected.isAfter(today)) selected = today;
             if (selected.isBefore(oldest)) selected = oldest;
@@ -47,10 +48,14 @@ final class UsageReport {
             first = day(from);
             last = day(Math.max(from, to-1));
             clipped = false;
+            daily = false;
         }
         // Derive both windows from one snapshot so midnight or a DST shift cannot skew them.
         Range recentDays(int count) {
             return new Range(midnight(last.minusDays(count-1)), to, zone);
+        }
+        Range previousWeek() {
+            return new Range(midnight(first.minusDays(7)), from, zone);
         }
         Range lastNight() {
             long start = last.minusDays(1).atTime(23, 0).atZone(zone).toInstant().toEpochMilli();

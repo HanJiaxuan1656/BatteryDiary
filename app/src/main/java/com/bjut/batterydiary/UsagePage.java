@@ -27,6 +27,7 @@ import static com.bjut.batterydiary.UsageReport.*;
 final class UsagePage {
     private final MainActivity app;
     private final Ui ui;
+    private final AppIcons icons = new AppIcons();
     private LocalDate selected; // null follows today, including at midnight
     private int period;
     private int limit = 12;
@@ -116,15 +117,49 @@ final class UsagePage {
         ui.add(card, row, 10);
         if (t.covered > 0 || report.longGaps > 0) {
             ui.add(body, ui.note("记录覆盖率 " + coverage(report) + "  ·  有效记录 " + time(t.covered)), 10);
-            if (Double.isFinite(t.litRate())) ui.add(body, ui.note("未接电亮屏掉电 " + rate(t.litRate())), 4);
+            if (period != DAY && Double.isFinite(t.litRate())) ui.add(body, ui.note("未接电亮屏掉电 " + rate(t.litRate())), 4);
             if (t.charging > 0) ui.add(body, ui.note("接电亮屏 " + time(t.charging) + "，只计时长。"), 4);
             if (report.longGaps > 0) ui.add(body, ui.note(gapNote(report)), 4);
         }
     }
-    void render(LinearLayout body, UsageReport report, boolean unavailable) {
+    private void dailyCard(LinearLayout body, UsageReport report, DailyReport daily) {
+        Totals t = report.total;
+        LinearLayout box = ui.card(body, 12);
+        LinearLayout title = ui.row();
+        ui.weight(title, ui.text("每日电池报告", 17, ui.ink, true));
+        String stamp = report.range.first.equals(LocalDate.now()) ? "截至 " + date(report.range.to, "HH:mm")
+                : SHORT.format(report.range.first);
+        title.addView(ui.text(stamp, 13, ui.muted, false));
+        ui.add(box, title, 0);
+        compareRow(box, "未接电", "当天", "前 7 天");
+        compareRow(box, "解锁亮屏", rate(t.litRate()), rate(daily.previousLit));
+        compareRow(box, "息屏", rate(t.offRate()), rate(daily.previousOff));
+        String change = difference("亮屏", t.litRate(), daily.previousLit);
+        if (change == null) change = difference("息屏", t.offRate(), daily.previousOff);
+        if (change != null) ui.add(box, ui.text(change, 14, ui.green, true), 12);
+        App top = daily.leadingApp;
+        if (top != null) {
+            ui.add(box, ui.text("已识别的应用中，“" + top.label + "”在前台时整机掉电最多：未接电使用 "
+                    + time(top.used - top.plugged) + "，约掉电 " + pct(top.drop) + "。", 14, ui.ink, false), 10);
+        }
+        if (!Double.isFinite(t.litRate()) || !Double.isFinite(t.offRate())) {
+            String missing = !Double.isFinite(t.litRate()) ? "亮屏不足 10 分钟" : "";
+            if (!Double.isFinite(t.offRate())) missing += (missing.isEmpty() ? "" : "、") + "息屏不足 1 小时";
+            ui.add(box, ui.note("当天未接电" + missing + "，不估算对应掉电率。"), 8);
+        }
+        ui.add(box, ui.note("前 7 天不含当天，按有效时长加权。每项至少需要 " + DailyReport.MIN_DAYS + " 天达标记录。"), 8);
+    }
+    private String difference(String state, double current, double baseline) {
+        double delta = current - baseline;
+        if (!Double.isFinite(delta) || Math.abs(delta) < .1) return null;
+        return state + "时每小时比前 7 天" + (delta > 0 ? "多" : "少") + "掉 "
+                + decimal(Math.abs(delta), 1, " 个百分点。");
+    }
+    void render(LinearLayout body, UsageReport report, DailyReport daily, boolean unavailable) {
         dates(body, report.range);
         Totals t = report.total;
         hero(body, report);
+        if (daily != null && t.covered > 0) dailyCard(body, report, daily);
         boolean allowed = UsageCapture.allowed(app), recording = RecorderService.running();
         boolean showStart = !recording && report.range.last.equals(LocalDate.now());
         if (showStart || !allowed || unavailable || t.covered == 0) {
@@ -225,6 +260,8 @@ final class UsagePage {
         TextView icon = ui.text(item.label.isEmpty() ? "?" : item.label.substring(0, item.label.offsetByCodePoints(0, 1)), 16, ui.green, true);
         icon.setGravity(Gravity.CENTER);
         icon.setBackground(ui.shape(ui.mint, 13));
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        icons.bind(icon, item.pkg, ui.dp(38));
         row.addView(icon, ui.dp(38), ui.dp(38));
         LinearLayout copy = ui.column();
         ui.pad(copy, 10, 0);

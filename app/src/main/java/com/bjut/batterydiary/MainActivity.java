@@ -55,6 +55,7 @@ public final class MainActivity extends Activity {
     private SharedPreferences preferences;
     private Pages pages;
     private UpdateController updates;
+    private DiaryFiles files;
     private UsagePage usage;
     private int page, previous, request;
     int metric, window = 1, filter, limit = 30;
@@ -70,6 +71,7 @@ public final class MainActivity extends Activity {
         journal = Journal.get(this);
         preferences = prefs(this);
         updates = new UpdateController(this);
+        files = new DiaryFiles(this);
         LinearLayout root = ui.column();
         root.setBackgroundColor(ui.paper);
         if (Build.VERSION.SDK_INT >= 30) {
@@ -108,6 +110,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onStart() {
         super.onStart();
+        BatteryWidget.refresh(this, null);
         if (page == USAGE) checkpoint();
         journal.listener = journalChanged;
         reload(false);
@@ -121,8 +124,17 @@ public final class MainActivity extends Activity {
         updates.stop();
         super.onStop();
     }
+    @Override protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        files.result(code, result, data);
+    }
+    @Override protected void onDestroy() {
+        files.dismiss();
+        super.onDestroy();
+    }
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (BatteryWidget.OPEN.equals(intent.getAction())) navigate(0);
         if (!PREVIEW && UpdateJob.enabled(this)) updates.check(false);
     }
     @Override public void onBackPressed() {
@@ -185,14 +197,14 @@ public final class MainActivity extends Activity {
         }
         if (page == USAGE) {
             pages = null;
-            journal.usage(usage.range(), (report, unavailable) -> {
+            journal.usage(usage.range(), (report, daily, unavailable) -> {
                 if (key != request) return;
                 body.removeAllViews();
                 if (report == null || journal.error) {
                     ui.add(body, ui.note("无法读取用电记录，请检查剩余存储空间。"), 8);
                     if (report == null) return;
                 }
-                usage.render(body, report, unavailable);
+                usage.render(body, report, daily, unavailable);
             });
             return;
         }
@@ -227,6 +239,7 @@ public final class MainActivity extends Activity {
     }
 
     void setTracking() {
+        if (journal.restoring()) { message("正在恢复日记，请稍后再开启记录。"); return; }
         Intent service = new Intent(this, RecorderService.class);
         if (running()) { stopService(service); return; }
         try {
@@ -368,13 +381,15 @@ public final class MainActivity extends Activity {
         ui.divider(data);
         actionRow(data, "系统通知设置", ui.ink, this::notificationSettings);
         ui.divider(data);
+        actionRow(data, "导出与备份", ui.green, files::menu);
+        ui.divider(data);
         actionRow(data, "清空电池日记", ui.danger, () -> new AlertDialog.Builder(this)
                 .setTitle("清空所有记录？").setMessage("将停止连续记录，并永久清除趋势、充放电日记、亮屏时间、应用使用记录和容量估算样本。设置会保留。")
                 .setNegativeButton("取消", null).setPositiveButton("停止并清空", (d, i) -> {
                     clearHistory(this);
                     navigate(0);
                 }).show());
-        ui.add(body, ui.note("电池和应用使用记录仅保存在本机，保留约 30 天。"
+        ui.add(body, ui.note("日记默认仅在本机保留约 30 天。手动导出的文件需自行保管和删除。"
                 + (PREVIEW ? "体验版不联网。" : "检查更新和下载时会连接 GitHub，不上传电池或应用数据。")), 12);
         ui.add(body, ui.text("读数说明", 18, ui.ink, true), 24);
         ui.add(body, ui.note("功率是电池端净电流绝对值与电压的乘积，不等于充电器输出。不同机型的电流方向和精度可能不同，缺少读数时显示“—”。"), 10);

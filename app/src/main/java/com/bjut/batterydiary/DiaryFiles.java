@@ -1,0 +1,118 @@
+package com.bjut.batterydiary;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.net.Uri;
+import android.widget.Toast;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** Storage Access Framework: the user selects a single document, never a directory. */
+final class DiaryFiles {
+    static final int CSV = 101, BACKUP = 102, RESTORE = 103;
+    private static final ExecutorService FILES = Executors.newSingleThreadExecutor();
+    private final MainActivity app;
+    private final Journal journal;
+    private AlertDialog dialog;
+
+    DiaryFiles(MainActivity app) {
+        this.app = app;
+        journal = Journal.get(app);
+    }
+    void menu() {
+        dialog = new AlertDialog.Builder(app).setTitle("导出与备份")
+                .setItems(new String[]{"导出电池采样 CSV", "备份电池日记", "从备份恢复"},
+                        (d, index) -> explain(CSV + index)).setNegativeButton("取消", null).show();
+    }
+    private void explain(int action) {
+        boolean restore = action == RESTORE;
+        if (restore && RecorderService.running()) { message("请先关闭连续记录，再恢复日记。"); return; }
+        String detail = action == CSV ? "导出近 30 天的采样和屏幕状态，不含应用包名。CSV 用于表格分析，不能用于恢复。"
+                : restore ? "选择可信的 .bdj 备份。将先校验文件并预览可恢复的数据，确认前不会覆盖日记。"
+                : "备份近 30 天的电池采样、屏幕状态及已记录的前台应用包名和时段。不含设置和授权。文件未加密，请妥善保管。";
+        if (!restore) detail += "\n\n如选择云盘，文件可能由该服务上传。建议选择本机存储。";
+        dialog = new AlertDialog.Builder(app).setTitle(restore ? "恢复日记" : "保存到文件")
+                .setMessage(detail).setNegativeButton("取消", null)
+                .setPositiveButton(restore ? "选择备份" : "选择位置", (d, i) -> pick(action)).show();
+    }
+    private void pick(int action) {
+        boolean restore = action == RESTORE;
+        Intent intent = new Intent(restore ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType(restore ? "*/*" : action == CSV ? "text/csv" : "application/octet-stream");
+        if (!restore) intent.putExtra(Intent.EXTRA_TITLE, "BatteryDiary-" + Ui.date(System.currentTimeMillis(), "yyyyMMdd-HHmmss")
+                + (action == CSV ? ".csv" : ".bdj"));
+        try { app.startActivityForResult(intent, action); }
+        catch (ActivityNotFoundException | SecurityException e) { message("系统文件选择器不可用。"); }
+    }
+    void result(int action, int result, Intent data) {
+        if (action < CSV || action > RESTORE || result != Activity.RESULT_OK || app.isFinishing() || app.isDestroyed()) return;
+        Uri uri = data == null ? null : data.getData();
+        if (uri == null || !"content".equals(uri.getScheme())) { message("无法访问所选文件。"); return; }
+        if (action == RESTORE) {
+            if (RecorderService.running()) { message("请先关闭连续记录，再恢复日记。"); return; }
+            AlertDialog check = dialog = new AlertDialog.Builder(app).setMessage("正在校验备份…")
+                    .setNegativeButton("取消", null).show();
+            FILES.execute(() -> read(uri, check));
+        } else {
+            AlertDialog saving = dialog = new AlertDialog.Builder(app).setMessage("正在导出日记…")
+                    .setNegativeButton("隐藏", null).show();
+            RecorderService.checkpoint();
+            journal.snapshot(action == BACKUP, archive -> {
+                if (archive == null) finish(saving, "无法读取日记，或记录数超过备份上限。");
+                else if (archive.rows.isEmpty()) finish(saving, "没有可导出的采样，所选文件为空。");
+                else FILES.execute(() -> write(uri, archive, action == CSV, saving));
+            });
+        }
+    }
+    private void write(Uri uri, DiaryArchive archive, boolean csv, AlertDialog saving) {
+        try (OutputStream out = app.getContentResolver().openOutputStream(uri, "wt")) {
+            if (out == null) throw new IOException();
+            if (csv) archive.csv(out); else archive.write(out);
+        } catch (IOException | RuntimeException e) {
+            app.runOnUiThread(() -> finish(saving, "写入失败，文件可能不完整。请检查保存位置和可用空间。"));
+            return;
+        }
+        app.runOnUiThread(() -> finish(saving, (csv ? "已导出 " : "已备份 ") + archive.rows.size() + " 条采样。"));
+    }
+    private void read(Uri uri, AlertDialog check) {
+        DiaryArchive archive;
+        try (InputStream in = app.getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException();
+            archive = DiaryArchive.read(in, System.currentTimeMillis());
+        } catch (IOException | RuntimeException e) {
+            app.runOnUiThread(() -> {
+                if (dialog == check && check.isShowing()) finish(check, "备份无效、无法读取或已超过 30 天。原日记未更改。");
+            });
+            return;
+        }
+        app.runOnUiThread(() -> {
+            if (dialog == check && check.isShowing()) confirm(archive);
+        });
+    }
+    private void confirm(DiaryArchive archive) {
+        dismiss();
+        if (app.isFinishing() || app.isDestroyed()) return;
+        dialog = new AlertDialog.Builder(app).setTitle("替换当前日记？")
+                .setMessage("备份时间：" + Ui.date(archive.savedAt, "yyyy-MM-dd HH:mm") + "\n近 30 天可恢复 "
+                        + archive.rows.size() + " 条采样、" + archive.spans.size() + " 段应用记录。\n\n将替换本机全部日记，不会合并。设置和系统授权保持不变。建议先备份当前日记。")
+                .setNegativeButton("取消", null).setPositiveButton("替换并恢复", (d, i) -> {
+                    AlertDialog applying = dialog = new AlertDialog.Builder(app).setMessage("正在恢复日记…").setCancelable(false).show();
+                    journal.restore(archive, ok -> finish(applying, ok ? "已恢复日记，连续记录仍关闭。"
+                            : "恢复失败，请确认已停录及存储空间充足。原日记未更改。"));
+                }).setOnDismissListener(d -> { if (dialog == d) dialog = null; }).show();
+    }
+    void dismiss() {
+        if (dialog != null) dialog.dismiss();
+        dialog = null;
+    }
+    private void finish(AlertDialog operation, String text) {
+        if (dialog == operation) dismiss();
+        message(text);
+    }
+    private void message(String text) { Toast.makeText(app.getApplicationContext(), text, Toast.LENGTH_LONG).show(); }
+}

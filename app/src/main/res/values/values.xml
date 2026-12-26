@@ -1,5 +1,8 @@
 <resources>
     <string name="app_name">电池日记</string>
+    <string name="widget_refresh">刷新电池读数</string>
+    <string name="widget_hint">点按刷新</string>
+    <string name="widget_description">电量、温度和充电状态。点按读数打开应用，点右侧刷新。</string>
     <color name="paper">#F3F6F4</color>
     <color name="green">#08785C</color>
     <color name="pine">#103E37</color>

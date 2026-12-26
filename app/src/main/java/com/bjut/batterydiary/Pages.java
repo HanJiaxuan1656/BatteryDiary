@@ -46,7 +46,7 @@ final class Pages {
         ui.add(message, desc, 5);
         ui.add(box, message, 0);
     }
-    private void chart(LinearLayout box, TrendChart plot, int height) {
+    private void chart(LinearLayout box, View plot, int height) {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(MATCH_PARENT, ui.dp(height));
         p.topMargin = ui.dp(10);
         box.addView(plot, p);
@@ -272,7 +272,20 @@ final class Pages {
             progress.addView(piece, p);
         }
         ui.add(hero, progress, 18);
-        ui.add(hero, ui.text("已采集 " + capacity.count + " 段有效记录 · 至少需要 3 段", 12, WHITE, false), 8);
+        String progressLabel = ready ? "以最近 " + capacity.count + " 段有效充电记录估算"
+                : "已采集 " + capacity.count + " 段有效记录 · 至少需要 3 段";
+        ui.add(hero, ui.text(progressLabel, 12, WHITE, false), 8);
+        if (ready) {
+            LinearLayout history = ui.card(body, 12);
+            heading(history, design > 0 ? "健康度趋势" : "满充容量趋势");
+            if (capacity.estimates.size() == 1) {
+                ui.add(history, ui.note("已得到首个估算值。再积累一段有效充电记录即可查看曲线。"), 8);
+            } else {
+                chart(history, new HealthChart(ui, capacity.estimates, design), 164);
+                ui.add(history, ui.note("近 30 天 · 按充电结束顺序排列，拖动查看每次估算。"
+                        + (design > 0 ? "按当前设计容量换算。" : "填写设计容量后可查看健康度。")), 8);
+            }
+        }
         LinearLayout info = ui.card(body, 12);
         heading(info, "电池容量");
         LinearLayout edit = ui.row();
