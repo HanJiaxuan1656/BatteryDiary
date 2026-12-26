@@ -165,6 +165,8 @@ public class AndroidTest {
         click("健康"); shows("填写容量"); shows("86 次");
         draw("health");
         screen.get().navigate(4); shows("系统通知设置");
+        shows("自动检查更新"); shows(BuildConfig.VERSION_NAME);
+        assertFalse(UpdateJob.enabled(app));
         draw("settings");
     }
     @Test public void recordingControlStartsServiceFromHome() throws Exception {

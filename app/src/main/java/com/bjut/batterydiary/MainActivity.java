@@ -35,7 +35,7 @@ public final class MainActivity extends Activity {
     private static final int[] ICONS = {R.drawable.ic_overview, R.drawable.ic_chart,
             R.drawable.ic_journal, R.drawable.ic_health};
     static final long[] WINDOWS = {6 * Analysis.HOUR, Analysis.DAY, 7 * Analysis.DAY};
-    private static final int ALERT_REQUEST = 80, TRACK_REQUEST = 81;
+    private static final int ALERT_REQUEST = 80, TRACK_REQUEST = 81, UPDATE_REQUEST = 82;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable journalChanged = () -> reload(false);
     private final Runnable liveRefresh = new Runnable() {
@@ -50,6 +50,7 @@ public final class MainActivity extends Activity {
     private Journal journal;
     private SharedPreferences preferences;
     private Pages pages;
+    private UpdateController updates;
     private int page, previous, request;
     int metric, window = 1, filter, limit = 30;
 
@@ -62,6 +63,7 @@ public final class MainActivity extends Activity {
         ui = new Ui(this);
         journal = Journal.get(this);
         preferences = prefs(this);
+        updates = new UpdateController(this);
         LinearLayout root = ui.column();
         root.setBackgroundColor(PAPER);
         if (Build.VERSION.SDK_INT >= 30) {
@@ -102,12 +104,18 @@ public final class MainActivity extends Activity {
         journal.listener = journalChanged;
         reload(false);
         handler.postDelayed(liveRefresh, 5000);
+        updates.start();
     }
     @Override protected void onStop() {
         if (journal.listener == journalChanged) journal.listener = null;
         ++request;
         handler.removeCallbacks(liveRefresh);
+        updates.stop();
         super.onStop();
+    }
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (UpdateJob.enabled(this)) updates.check(false);
     }
     @Override public void onBackPressed() {
         if (page == 4) navigate(previous);
@@ -222,7 +230,11 @@ public final class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
         super.onRequestPermissionsResult(code, names, results);
         boolean granted = results.length != 0 && results[0] == PackageManager.PERMISSION_GRANTED;
-        if (code == ALERT_REQUEST && granted && canAlert(this)) saveAlert(true);
+        if (code == UPDATE_REQUEST) {
+            if (!granted) message("未允许通知，打开应用时仍会提醒更新");
+            updates.check(false);
+            reload(false);
+        } else if (code == ALERT_REQUEST && granted && canAlert(this)) saveAlert(true);
         else {
             if (!granted) message("未授权通知，仍可记录，但无法发送充电提醒");
             reload(false);
@@ -265,6 +277,15 @@ public final class MainActivity extends Activity {
         ui.action(row, 0, 12, control::performClick);
         ui.add(box, row, 0);
     }
+    private void changeUpdates() {
+        boolean enable = !UpdateJob.enabled(this);
+        updates.stop();
+        UpdateJob.configure(this, enable);
+        reload(false);
+        if (!enable) return;
+        if (needsPermission()) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, UPDATE_REQUEST);
+        else updates.start();
+    }
     private void settings() {
         controls(body, 0);
         ui.add(body, ui.note("连续记录会启动前台服务，可从通知栏停止。系统休眠或限制后台运行时可能缺少记录，重启手机后需要重新开启。"), 12);
@@ -279,11 +300,17 @@ public final class MainActivity extends Activity {
                     journal.clear();
                     navigate(0);
                 }).show());
-        ui.add(body, ui.note("只在本机保存最近 30 天的电池数据。无需账号，不申请网络权限，不上传数据。"), 12);
+        ui.add(body, ui.note("电池数据仅保存在本机，保留约 30 天。检查更新和下载时会连接 GitHub，不上传电池数据。"), 12);
+        LinearLayout updatesCard = ui.card(body, 20);
+        ui.pad(updatesCard, 16, 3);
+        toggle(updatesCard, R.drawable.ic_update, "自动检查更新", "约每 12 小时检查 GitHub，有新版时提醒",
+                UpdateJob.enabled(this), this::changeUpdates);
+        ui.divider(updatesCard);
+        actionRow(updatesCard, "检查更新", INK, () -> updates.check(true));
+        ui.add(body, ui.note("当前版本  " + BuildConfig.VERSION_NAME + (BuildConfig.DEBUG ? "  ·  调试版" : "")), 10);
         ui.add(body, ui.text("读数说明", 18, INK, true), 24);
         ui.add(body, ui.note("功率是电池端净电流绝对值与电压的乘积，不等于充电器输出。不同机型的电流方向和精度可能不同，缺少读数时显示“—”。"), 10);
         ui.add(body, ui.note("连续放电至少 10 分钟且电量下降至少 2 个百分点后，根据最近最多 3 小时的耗电速度估算续航。两次采样间隔超过 15 分钟时分段。"), 10);
-        ui.add(body, ui.note("电池日记  ·  0.1.0"), 24);
     }
     private void actionRow(LinearLayout box, String title, int color, Runnable click) {
         LinearLayout row = ui.row();

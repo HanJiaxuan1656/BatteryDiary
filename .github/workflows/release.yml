@@ -1,0 +1,65 @@
+name: Publish Android update
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: write
+concurrency: publish-android
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK components
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"'
+      - name: Check tag, release notes and previous version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]]
+          test -s "docs/releases/$GITHUB_REF_NAME.md"
+          previous=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
+          if [[ -n "$previous" ]]; then
+            gh release download "$previous" --pattern update.json --output "$RUNNER_TEMP/previous.json"
+          fi
+      - name: Test and build
+        run: ./gradlew --no-daemon testDebugUnitTest testReleaseUnitTest lintDebug lintRelease assembleRelease
+      - name: Sign the APK with the persistent release key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${KEYSTORE_BASE64:?Configure Android signing secrets first (docs/publishing.md)}"
+          : "${STORE_PASS:?}" "${KEY_ALIAS:?}" "${KEY_PASS:?}"
+          umask 077
+          key="$RUNNER_TEMP/signing.keystore"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$key"
+          mkdir -p "$RUNNER_TEMP/assets"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "$RUNNER_TEMP/assets/BatteryDiary.apk" \
+            app/build/outputs/apk/release/app-release-unsigned.apk
+      - name: Verify certificate and construct update feed from the signed APK
+        env:
+          CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          python3 scripts/prepare_release.py "$GITHUB_REF_NAME" "$RUNNER_TEMP/assets/BatteryDiary.apk" \
+            --cert "$CERT_SHA256" --previous "$RUNNER_TEMP/previous.json"
+      - name: Publish once all assets are ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "电池日记 $GITHUB_REF_NAME" \
+            --notes-file "docs/releases/$GITHUB_REF_NAME.md" "$RUNNER_TEMP/assets/BatteryDiary.apk" \
+            "$RUNNER_TEMP/assets/update.json" "$RUNNER_TEMP/assets/SHA256SUMS.txt"

@@ -11,3 +11,11 @@ local.properties
 *.aab
 captures/
 *.log
+dist/
+*.p12
+*.pfx
+*.pem
+*.key
+keystore.properties
+signing.properties
+.env
