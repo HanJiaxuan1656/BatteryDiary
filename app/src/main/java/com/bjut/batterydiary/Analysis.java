@@ -7,7 +7,7 @@ import java.util.List;
 /** Analytics only use observations; never interpolate across sleep or a recording stop. */
 final class Analysis {
     static final long MINUTE = 60_000L, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
-    static final long MAX_GAP = 15 * MINUTE;
+    static final long DELAYED = 3 * MINUTE, MAX_GAP = 15 * MINUTE;
     static final int MIN_SESSIONS = 3;
 
     static boolean adjacent(Sample a, Sample b) {

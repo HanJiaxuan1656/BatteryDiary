@@ -159,11 +159,21 @@ final class Ui {
         if (ms < Analysis.MINUTE) return ms < 1000 ? "不足 1 秒" : ms / 1000 + " 秒";
         return duration(ms);
     }
+    static String interval(long ms) {
+        if (ms < Analysis.MINUTE || ms >= Analysis.HOUR) return time(ms);
+        long seconds = ms / 1000 % 60;
+        return ms / Analysis.MINUTE + " 分" + (seconds == 0 ? "钟" : " " + seconds + " 秒");
+    }
     static String pct(double value) {
         return value > 0 && value < .05 ? "<0.1%" : decimal(value, 1, "%");
     }
     static String coverage(UsageReport report) {
-        double value = report.coverage();
+        return coveragePct(report.coverage());
+    }
+    static String recordingCoverage(UsageReport report) {
+        return coveragePct(report.recordingCoverage());
+    }
+    private static String coveragePct(double value) {
         return value < 100 && value >= 99.95 ? ">99.9%" : pct(value);
     }
     static String netChange(int drop) {

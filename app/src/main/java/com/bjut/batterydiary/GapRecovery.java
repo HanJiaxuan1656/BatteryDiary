@@ -12,19 +12,18 @@ import static com.bjut.batterydiary.UsageReport.Span;
 final class GapRecovery {
     static final long LIMIT = Analysis.DAY;
     final List<Span> spans = new ArrayList<>();
-    String ongoing;
+    ForegroundActivity ongoing;
 
     static boolean eligible(Sample a, Sample b) {
         return Analysis.gap(a, b) && b.time - a.time <= LIMIT;
     }
 
     // On older Android releases UsageEvents does not expose lock/screen boundaries.
-    static GapRecovery replay(Sample a, Sample b, String previous, UsageEvents events) {
+    static GapRecovery replay(Sample a, Sample b, ForegroundActivity previous, UsageEvents events) {
         GapRecovery result = new GapRecovery();
         if (Build.VERSION.SDK_INT < 28 || !eligible(a, b)) return result;
         boolean unlocked = a.screen == Sample.UNLOCKED;
-        String active = unlocked ? previous : null;
-        String activity = null;
+        ForegroundActivity active = unlocked ? previous : null;
         boolean resumed = false;
         long start = a.time, last = a.time;
         UsageEvents.Event e = new UsageEvents.Event();
@@ -37,32 +36,29 @@ final class GapRecovery {
             if (type == DEVICE_SHUTDOWN || type == DEVICE_STARTUP) return new GapRecovery();
             String pkg = e.getPackageName();
             if (type == SCREEN_NON_INTERACTIVE || type == KEYGUARD_SHOWN) {
-                if (unlocked && resumed && time > start) result.spans.add(new Span(start, time, active, true));
+                if (unlocked && resumed && time > start) result.spans.add(new Span(start, time, active.pkg, true));
                 active = null;
                 unlocked = resumed = false;
             } else if (type == KEYGUARD_HIDDEN) {
                 if (!unlocked) start = time;
                 unlocked = true;
             } else if (pkg != null && !pkg.isEmpty() && type == MOVE_TO_FOREGROUND) {
-                activity = e.getClassName();
-                if (pkg.equals(active) && resumed) continue;
-                if (unlocked && resumed && time > start) result.spans.add(new Span(start, time, active, true));
-                active = pkg;
+                ForegroundActivity next = new ForegroundActivity(pkg, e.getClassName());
+                if (resumed && pkg.equals(active.pkg)) { active = next; continue; }
+                if (unlocked && resumed && time > start) result.spans.add(new Span(start, time, active.pkg, true));
+                active = next;
                 start = time;
                 resumed = true;
-            } else if (active != null && active.equals(pkg)
-                    && (type == MOVE_TO_BACKGROUND || type == ACTIVITY_STOPPED)) {
-                // A previous screen in the same package may stop after the new one has resumed.
-                if (activity != null && e.getClassName() != null && !activity.equals(e.getClassName())) continue;
+            } else if (active != null && active.endedBy(e)) {
                 // A matching pause can confirm an app already observed at the left endpoint.
-                if (unlocked && time > start) result.spans.add(new Span(start, time, active, true));
+                if (unlocked && time > start) result.spans.add(new Span(start, time, active.pkg, true));
                 active = null;
                 resumed = false;
             }
         }
         // An empty event stream never extends a stale app to the right endpoint.
         if (unlocked && resumed && b.screen == Sample.UNLOCKED) {
-            if (b.time > start) result.spans.add(new Span(start, b.time, active, true));
+            if (b.time > start) result.spans.add(new Span(start, b.time, active.pkg, true));
             result.ongoing = active;
         }
         return result;

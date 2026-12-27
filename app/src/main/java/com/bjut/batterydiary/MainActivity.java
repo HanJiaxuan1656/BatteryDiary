@@ -44,11 +44,13 @@ public final class MainActivity extends Activity {
     private final Runnable journalChanged = () -> reload(false);
     private final Runnable liveRefresh = new Runnable() {
         @Override public void run() {
+            if (status != null) status.setText(getString(R.string.sampling_status, recordingStatus()));
             if (pages != null && pages.live != null) pages.live.accept(Battery.read(MainActivity.this, false));
             handler.postDelayed(this, 5000);
         }
     };
     private Ui ui;
+    private TextView status;
     private ScrollView scroll;
     private LinearLayout header, tabs, body;
     private Journal journal;
@@ -199,6 +201,7 @@ public final class MainActivity extends Activity {
     /** Ignore stale reads after switching tabs or stopping the activity. */
     void reload(boolean resetScroll) {
         int key = ++request;
+        status = null;
         if (resetScroll) scroll.scrollTo(0, 0);
         if (page == SETTINGS || page == BACKGROUND) {
             pages = null;
@@ -300,11 +303,13 @@ public final class MainActivity extends Activity {
 
     void backgroundSettings() { navigate(BACKGROUND); }
     void samplingDiagnostics() { new BackgroundGuide(this, ui).diagnostics(page != BACKGROUND); }
+    String samplingSnapshot() { return new BackgroundGuide(this, ui).snapshot(); }
+    void exportDiagnostics() { files.exportDiagnostics(); }
 
     void controls(LinearLayout parent, int gap) {
         LinearLayout box = ui.card(parent, gap);
         ui.pad(box, 16, 3);
-        toggle(box, R.drawable.ic_record, "连续记录", running() ? "服务运行中 · 唤醒时约每分钟采样" : "记录电池趋势、亮屏时间与用电日记",
+        toggle(box, R.drawable.ic_record, "连续记录", running() ? new BackgroundGuide(this, ui).hint() : "记录电池趋势、亮屏时间与用电日记",
                 running(), this::setTracking);
         ui.divider(box);
         boolean on = preferences.getBoolean(ALERT_KEY, false);
@@ -331,10 +336,14 @@ public final class MainActivity extends Activity {
         } else if (running()) {
             ui.divider(box);
             LinearLayout hint = ui.row();
-            ui.pad(hint, 0, 14);
-            ui.weight(hint, ui.note(new BackgroundGuide(this, ui).hint()));
-            hint.addView(ui.text("检查后台设置  ›", 14, ui.green, true));
-            ui.action(hint, 0, 10, this::backgroundSettings);
+            status = ui.text(getString(R.string.sampling_status, recordingStatus()), 13, ui.ink, true);
+            ui.pad(status, 0, 15);
+            ui.action(status, 0, 10, this::samplingDiagnostics);
+            ui.weight(hint, status);
+            TextView guide = ui.text("检查后台设置  ›", 14, ui.green, true);
+            ui.pad(guide, 0, 15);
+            ui.action(guide, 0, 10, this::backgroundSettings);
+            hint.addView(guide);
             ui.add(box, hint, 0);
         }
     }
@@ -419,7 +428,7 @@ public final class MainActivity extends Activity {
         actionRow(data, "导出与备份", ui.green, files::menu);
         ui.divider(data);
         actionRow(data, "清空电池日记", ui.danger, () -> new AlertDialog.Builder(this)
-                .setTitle("清空所有记录？").setMessage("将停止连续记录，并永久清除趋势、充放电日记、亮屏时间、应用使用记录和容量估算样本。设置会保留。")
+                .setTitle("清空所有记录？").setMessage("将停止连续记录，并永久清除趋势、充放电日记、亮屏时间、应用使用记录、采样诊断和容量估算样本。设置会保留。")
                 .setNegativeButton("取消", null).setPositiveButton("停止并清空", (d, i) -> {
                     clearHistory(this);
                     navigate(0);

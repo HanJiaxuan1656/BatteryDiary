@@ -57,6 +57,9 @@ public final class RecorderService extends Service {
         return c.getSharedPreferences("settings", MODE_PRIVATE);
     }
     static boolean running() { return active != null && !active.stopped; }
+    static String recordingStatus() {
+        return running() ? active.stats.status(SystemClock.elapsedRealtime()) : "已停止记录";
+    }
     static void stopRecording(Context app) {
         prefs(app).edit().remove(RESUMABLE).apply();
         if (active != null) active.halt(false);
@@ -74,16 +77,20 @@ public final class RecorderService extends Service {
     static void alertChanged() {
         if (active != null) {
             active.notifications.cancel(ALERT);
-            active.sample("提醒设置", null, false);
+            active.sample("提醒设置", null, true);
         }
     }
     static void guardChanged() {
-        if (active != null) active.sample("采样设置", null, false);
+        if (running()) {
+            Journal.get(active).event(prefs(active).getBoolean(CHARGE_GUARD_KEY, false)
+                    ? "已开启充电加强采样" : "已关闭充电加强采样");
+            active.sample("采样设置", null, true);
+        }
     }
     static String diagnostics() {
         RecorderService service = active;
         if (service == null || service.stopped) return "连续记录未运行";
-        return service.stats.summary() + "\n系统兜底：" + service.guard.status();
+        return recordingStatus() + "\n" + service.stats.summary() + "\n系统兜底：" + service.guard.status();
     }
 
     private final BroadcastReceiver changes = new BroadcastReceiver() {
@@ -142,6 +149,7 @@ public final class RecorderService extends Service {
             if (timer != null) timer.quit();
             stopForeground(STOP_FOREGROUND_REMOVE);
             prefs(this).edit().remove(RESUMABLE).apply();
+            Journal.get(this).event("连续记录启动失败");
             Toast.makeText(this, "系统未允许启动连续记录", Toast.LENGTH_LONG).show();
             stopSelf();
             return START_NOT_STICKY;
@@ -154,7 +162,9 @@ public final class RecorderService extends Service {
         } catch (RuntimeException unsupported) {
             appOps = null; // Permission is also checked on each unlocked sample.
         }
-        sample(intent == null ? "系统重建" : "开启记录", null, false);
+        String reason = intent == null ? "系统重建" : "开启记录";
+        Journal.get(this).event(reason + (prefs(this).getBoolean(CHARGE_GUARD_KEY, false) ? " · 充电加强已开启" : ""));
+        sample(reason, null, true);
         worker.postDelayed(tick, Analysis.MINUTE);
         notifyView();
         return START_STICKY;
@@ -179,22 +189,26 @@ public final class RecorderService extends Service {
     private synchronized void sample(String source, Intent event, boolean checkpoint) {
         if (stopped) return;
         String action = event == null ? null : event.getAction();
-        if (Intent.ACTION_TIME_TICK.equals(action) && !stats.due(SystemClock.elapsedRealtime())) return;
+        boolean minute = Intent.ACTION_TIME_TICK.equals(action);
+        boolean scheduled = !checkpoint && (event == null || minute);
+        boolean due = scheduled && stats.due(SystemClock.elapsedRealtime());
+        if (minute && !due) return;
         // The sticky battery intent may still say "charging" immediately after unplugging.
         if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) awaitingUnplug = true;
         if (Intent.ACTION_POWER_CONNECTED.equals(action)) awaitingUnplug = false;
         Battery battery = readBattery(Intent.ACTION_BATTERY_CHANGED.equals(action) ? event : null);
         if (battery == null) {
-            stats.invalid++;
+            if (stats.invalidReading()) Journal.get(this).event("未取得有效电池读数 · " + source);
             guard.arm(false, false);
             return;
         }
         Sample s = battery.value;
         if (!s.plugged()) awaitingUnplug = false; // The sticky state caught up.
-        boolean recorded = checkpoint ? last == null || s.time > last.time : Analysis.shouldRecord(last, s);
+        // 只有定时任务可以越过刚保存的界面读数。重复电池广播不应推迟兜底闹钟。
+        boolean recorded = checkpoint ? last == null || s.time > last.time : Analysis.shouldRecord(last, s)
+                || (due && s.time > last.time);
         if (recorded) {
-            stats.record(s.time, SystemClock.elapsedRealtime(), SystemClock.uptimeMillis(), source, checkpoint);
-            Journal.get(this).add(s, stats);
+            save(s, source, checkpoint);
             last = s;
         }
         boolean mayWake = !awaitingUnplug && s.plugged() && s.level < 100
@@ -202,6 +216,12 @@ public final class RecorderService extends Service {
                 && prefs(this).getBoolean(CHARGE_GUARD_KEY, false);
         guard.arm(mayWake, recorded);
         handler.post(() -> publish(battery, recorded));
+    }
+
+    private void save(Sample s, String source, boolean checkpoint) {
+        SamplingStats.Reading stamp = stats.record(s.time, SystemClock.elapsedRealtime(),
+                SystemClock.uptimeMillis(), source, checkpoint);
+        Journal.get(this).add(s, stats, stamp);
     }
 
     private Battery readBattery(Intent event) {
@@ -251,7 +271,8 @@ public final class RecorderService extends Service {
         timer.quit();
         if (!discard) {
             Battery b = readBattery(null);
-            if (b != null && (last == null || b.value.time > last.time)) Journal.get(this).add(b.value, stats);
+            if (b != null && (last == null || b.value.time > last.time)) save(b.value, "结束记录", true);
+            Journal.get(this).event(prefs(this).getBoolean(RESUMABLE, false) ? "记录服务结束" : "手动停止记录");
             Journal.get(this).finishUsage();
         }
     }

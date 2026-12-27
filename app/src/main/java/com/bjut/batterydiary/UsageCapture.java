@@ -16,8 +16,8 @@ import static com.bjut.batterydiary.UsageReport.Span;
 final class UsageCapture {
     private final Context app;
     private Sample last;
-    private long since;
-    private String foreground;
+    private long since, queryFrom;
+    private ForegroundActivity foreground;
     private boolean tracking;
     boolean unavailable;
 
@@ -48,7 +48,7 @@ final class UsageCapture {
             Sample before = last;
             flush(db);
             if (last == null) return; // Permission was lost during the flush.
-            String previous = foreground;
+            ForegroundActivity previous = foreground;
             reset();
             if (GapRecovery.eligible(before, next)) {
                 GapRecovery recovered = recover(before, next, previous);
@@ -68,6 +68,10 @@ final class UsageCapture {
             foreground = null;
         } else if (!tracking) {
             since = next.time;
+            // 系统有时先上报应用恢复，再通知解锁。只在开始跟踪时回看，且不越过
+            // 最近的锁屏采样。撤权、补录或查询失败后不能用旧事件重新激活原应用。
+            long lookback = Math.max(0, since - 2 * Analysis.MINUTE);
+            queryFrom = last != null ? Math.max(last.time, lookback) : next.boundary ? lookback : since;
             tracking = true;
         }
         last = next;
@@ -88,14 +92,14 @@ final class UsageCapture {
             // Do not guess the app across an inaccessible / locked user profile.
             unavailable = true;
             foreground = null;
-            since = end;
+            since = queryFrom = end;
             return;
         }
         if (!allowed(app)) { reset(); return; }
         save(db, spans);
-        since = end;
+        since = queryFrom = end;
     }
-    GapRecovery recover(Sample a, Sample b, String previous) {
+    GapRecovery recover(Sample a, Sample b, ForegroundActivity previous) {
         if (Build.VERSION.SDK_INT < 28 || !GapRecovery.eligible(a, b) || !allowed(app)) return null;
         try {
             UsageStatsManager manager = app.getSystemService(UsageStatsManager.class);
@@ -119,9 +123,7 @@ final class UsageCapture {
     }
     private List<Span> read(long start, long end) {
         UsageStatsManager manager = app.getSystemService(UsageStatsManager.class);
-        // A short lookback seeds an already resumed activity, but no time before start is stored.
-        long queryStart = foreground == null ? Math.max(0, start - 2 * Analysis.MINUTE) : start;
-        UsageEvents events = manager.queryEvents(queryStart, end);
+        UsageEvents events = manager.queryEvents(queryFrom, end);
         if (events == null) throw new IllegalStateException("Usage events unavailable");
         List<Span> spans = new ArrayList<>();
         long pos = start;
@@ -134,13 +136,16 @@ final class UsageCapture {
             int type = e.getEventType();
             // MOVE_* are the API 26 names for ACTIVITY_RESUMED / ACTIVITY_PAUSED.
             boolean resume = type == UsageEvents.Event.MOVE_TO_FOREGROUND;
-            if (!resume && !(type == UsageEvents.Event.MOVE_TO_BACKGROUND && pkg.equals(foreground))) continue;
-            if (resume && pkg.equals(foreground)) continue;
-            if (time > pos && foreground != null) spans.add(new Span(pos, time, foreground));
+            if (!resume && (foreground == null || !foreground.endedBy(e))) continue;
+            if (resume && foreground != null && pkg.equals(foreground.pkg)) {
+                foreground = new ForegroundActivity(pkg, e.getClassName());
+                continue; // The screen changed, not the package or start of this span.
+            }
+            if (time > pos && foreground != null) spans.add(new Span(pos, time, foreground.pkg));
             pos = Math.max(pos, time);
-            foreground = resume ? pkg : null;
+            foreground = resume ? new ForegroundActivity(pkg, e.getClassName()) : null;
         }
-        if (foreground != null && pos < end) spans.add(new Span(pos, end, foreground));
+        if (foreground != null && pos < end) spans.add(new Span(pos, end, foreground.pkg));
         return spans;
     }
 }

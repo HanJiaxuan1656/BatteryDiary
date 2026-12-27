@@ -21,7 +21,8 @@ import java.util.function.Function;
 
 /** Single FIFO for reads and writes; record callbacks always run on the main thread. */
 final class Journal extends SQLiteOpenHelper {
-    private static final int VERSION = 3;
+    private static final int VERSION = 4;
+    static final int MAX_EVENTS = 2048;
     private static Journal instance;
     static synchronized Journal get(Context c) {
         if (instance == null) instance = new Journal(c.getApplicationContext());
@@ -71,6 +72,9 @@ final class Journal extends SQLiteOpenHelper {
                     + "AND b.time-a.time > ? AND b.time-a.time <= ? AND a.time >= ?",
                     new Object[]{Analysis.MAX_GAP, GapRecovery.LIMIT, System.currentTimeMillis() - 7 * Analysis.DAY});
         }
+        if (from < 4 && to >= 4) {
+            db.execSQL("CREATE TABLE sampling_event (time INTEGER NOT NULL, detail TEXT NOT NULL)");
+        }
     }
 
     private SQLiteDatabase open() {
@@ -80,24 +84,60 @@ final class Journal extends SQLiteOpenHelper {
             db.delete("reading", "time < ?", new String[]{Long.toString(now - 30 * Analysis.DAY)});
             db.delete("foreground", "end_ms < ?", new String[]{Long.toString(now - 30 * Analysis.DAY)});
             db.delete("legacy_gap", "end_ms < ?", new String[]{Long.toString(now - 7 * Analysis.DAY)});
+            try {
+                db.delete("sampling_event", "time < ?", new String[]{Long.toString(now - 7 * Analysis.DAY)});
+            } catch (SQLiteException e) { Log.w("Journal", "Diagnostic cleanup failed", e); }
             prunedAt = now;
         }
         return db;
     }
 
-    void add(Sample s) { add(s, null); }
-    void add(Sample reading, SamplingStats stats) {
-        write(stats, db -> {
+    // This log is local only, excludes package names and is never included in backups.
+    // Best effort: a failure here must not turn a successful reading into a write error.
+    private void appendEvent(long time, String detail) {
+        try {
+            SQLiteDatabase db = getWritableDatabase();
+            db.execSQL("INSERT INTO sampling_event VALUES (?,?)", new Object[]{time, detail});
+            db.execSQL("DELETE FROM sampling_event WHERE rowid <= (SELECT rowid FROM sampling_event "
+                    + "ORDER BY rowid DESC LIMIT 1 OFFSET " + MAX_EVENTS + ")");
+        } catch (SQLiteException e) { Log.w("Journal", "Diagnostic log unavailable", e); }
+    }
+    void event(String detail) {
+        long time = System.currentTimeMillis();
+        io.execute(() -> appendEvent(time, detail));
+    }
+    void diagnostics(int limit, Consumer<String> callback) {
+        io.execute(() -> {
+            long now = System.currentTimeMillis();
+            String[] args = {Long.toString(now - 7 * Analysis.DAY), Long.toString(now), Integer.toString(limit)};
+            try (Cursor c = open().rawQuery("SELECT time,detail FROM sampling_event WHERE time BETWEEN ? AND ? "
+                    + "ORDER BY rowid DESC LIMIT ?", args)) {
+                StringBuilder history = new StringBuilder();
+                while (c.moveToNext()) {
+                    if (history.length() > 0) history.append('\n');
+                    history.append(Ui.date(c.getLong(0), "MM-dd HH:mm:ss")).append("  ").append(c.getString(1));
+                }
+                main.post(() -> callback.accept(history.toString()));
+            } catch (SQLiteException e) { main.post(() -> callback.accept(null)); }
+        });
+    }
+
+    void add(Sample s) { add(s, null, null); }
+    void add(Sample reading, SamplingStats stats, SamplingStats.Reading stamp) {
+        write(stats, stamp, db -> {
             // If the first insert failed, the first row that actually survives must still
             // separate this recording from data saved before the user stopped or restarted.
-            Sample s = stats != null && stats.savedAt == 0 && !reading.boundary
+            Sample s = stats != null && !stats.hasSaved() && !reading.boundary
                     ? new Sample(reading.time, reading.level, reading.source, reading.temperature,
                             reading.millivolts, reading.microamps, reading.microampHours, true, reading.screen)
                     : reading;
             db.execSQL("INSERT INTO reading VALUES (?,?,?,?,?,?,?,?,?)", new Object[]{
                     s.time, s.level, s.source, s.temperature, s.millivolts, s.microamps,
                     s.microampHours, s.boundary ? 1 : 0, s.screen});
-            if (stats != null) stats.savedAt = System.currentTimeMillis();
+            if (stats != null) {
+                String event = stats.saved(stamp, s.plugged(), System.currentTimeMillis());
+                if (event != null) appendEvent(s.time, event);
+            }
             capture.record(db, s);
         });
     }
@@ -119,15 +159,16 @@ final class Journal extends SQLiteOpenHelper {
                 db.delete("reading", null, null);
                 db.delete("foreground", null, null);
                 db.delete("legacy_gap", null, null);
+                db.delete("sampling_event", null, null);
                 db.setTransactionSuccessful();
             } finally { db.endTransaction(); }
         });
     }
 
     private void write(Consumer<SQLiteDatabase> action) {
-        write(null, action);
+        write(null, null, action);
     }
-    private void write(SamplingStats stats, Consumer<SQLiteDatabase> action) {
+    private void write(SamplingStats stats, SamplingStats.Reading stamp, Consumer<SQLiteDatabase> action) {
         io.execute(() -> {
             try {
                 action.accept(open());
@@ -135,7 +176,11 @@ final class Journal extends SQLiteOpenHelper {
                 main.removeCallbacks(written);
                 main.post(written);
             } catch (SQLiteException e) {
-                if (stats != null) stats.failedAt = System.currentTimeMillis();
+                if (stats != null) {
+                    long now = System.currentTimeMillis();
+                    if (stats.wasSaved(stamp)) appendEvent(now, "应用时段写入失败，电池读数已保存");
+                    else if (stats.failed(now)) appendEvent(now, "电池读数写入失败");
+                }
                 Log.e("Journal", "Write failed", e);
                 main.post(() -> {
                     error = true;
@@ -145,13 +190,25 @@ final class Journal extends SQLiteOpenHelper {
         });
     }
 
-    private List<Sample> readings(SQLiteDatabase db, long from, long to) {
-        return readings(db, from, to, Integer.MAX_VALUE);
+    // 统计时需要窗口外的相邻读数：15 分钟用于分摊跨界掉电，再向外各取最近的时间点，
+    // 才能识别横跨整天的中断。补录的 24 小时上限只限制应用事件查询，不限制缺口统计。
+    // 普通趋势、CSV 和备份仍然严格按请求范围读取，不带额外端点。
+    private List<Sample> reportReadings(SQLiteDatabase db, long from, long to) {
+        long now = System.currentTimeMillis();
+        String left = Long.toString(from - Analysis.MAX_GAP);
+        String right = Long.toString(Math.min(now, to + Analysis.MAX_GAP));
+        String sql = "SELECT * FROM reading WHERE time BETWEEN "
+                + "COALESCE((SELECT MAX(time) FROM reading WHERE time < ?), ?) AND "
+                + "COALESCE((SELECT MIN(time) FROM reading WHERE time > ? AND time <= ?), ?) ORDER BY rowid";
+        return readRows(db, sql, new String[]{left, left, right, Long.toString(now), right}, Integer.MAX_VALUE);
     }
     private List<Sample> readings(SQLiteDatabase db, long from, long to, int limit) {
+        return readRows(db, "SELECT * FROM reading WHERE time BETWEEN ? AND ? ORDER BY rowid",
+                new String[]{Long.toString(from), Long.toString(to)}, limit);
+    }
+    private List<Sample> readRows(SQLiteDatabase db, String sql, String[] bounds, int limit) {
         List<Sample> rows = new ArrayList<>();
-        String[] bounds = {Long.toString(from), Long.toString(to)};
-        try (Cursor c = db.rawQuery("SELECT * FROM reading WHERE time BETWEEN ? AND ? ORDER BY rowid", bounds)) {
+        try (Cursor c = db.rawQuery(sql, bounds)) {
             if (c.getCount() > limit) throw new SQLiteException("Too many readings for one archive");
             while (c.moveToNext()) {
                 rows.add(sample(c, 0));
@@ -199,6 +256,7 @@ final class Journal extends SQLiteOpenHelper {
                     db.delete("reading", null, null);
                     db.delete("foreground", null, null);
                     db.delete("legacy_gap", null, null);
+                    db.delete("sampling_event", null, null);
                     insertArchive(db, archive);
                     db.setTransactionSuccessful();
                 } finally { db.endTransaction(); }
@@ -240,12 +298,13 @@ final class Journal extends SQLiteOpenHelper {
         }
     }
     void load(long since, Consumer<List<Sample>> callback) {
-        query(since, System.currentTimeMillis(), Function.identity(), callback);
+        long now = System.currentTimeMillis();
+        query(db -> readings(db, since, now, Integer.MAX_VALUE), callback);
     }
-    private <T> void query(long from, long to, Function<List<Sample>, T> analyze, Consumer<T> callback) {
+    private <T> void query(Function<SQLiteDatabase, T> analyze, Consumer<T> callback) {
         io.execute(() -> {
             try {
-                T result = analyze.apply(readings(open(), from, to));
+                T result = analyze.apply(open());
                 main.post(() -> callback.accept(result));
             } catch (SQLiteException e) { main.post(() -> callback.accept(null)); }
         });
@@ -260,20 +319,14 @@ final class Journal extends SQLiteOpenHelper {
             today = new UsageReport(day, rows, recovered);
             night = UsageReport.summary(day.lastNight(), rows);
             recent = new ArrayList<>();
-            for (Sample s : rows) if (s.time >= day.to - window) recent.add(s);
+            for (Sample s : rows) if (s.time >= day.to - window && s.time <= day.to) recent.add(s);
         }
     }
     // Home only needs stored recovery times, never app names or a new system query.
     void overview(long window, Consumer<Overview> callback) {
         UsageReport.Range day = new UsageReport.Range(null, UsageReport.DAY, System.currentTimeMillis(), ZoneId.systemDefault());
-        long from = Math.min(day.to - window, day.from - GapRecovery.LIMIT);
-        io.execute(() -> {
-            try {
-                SQLiteDatabase db = open();
-                Overview overview = new Overview(readings(db, from, day.to), day, window, spans(db, day, true));
-                main.post(() -> callback.accept(overview));
-            } catch (SQLiteException e) { main.post(() -> callback.accept(null)); }
-        });
+        long from = Math.min(day.to - window, day.lastNight().from);
+        query(db -> new Overview(reportReadings(db, from, day.to), day, window, spans(db, day, true)), callback);
     }
     private List<UsageReport.Span> spans(SQLiteDatabase db, UsageReport.Range range, boolean onlyRecovered) {
         List<UsageReport.Span> result = new ArrayList<>();
@@ -295,7 +348,7 @@ final class Journal extends SQLiteOpenHelper {
     }
     void compare(Consumer<Comparison> callback) {
         UsageReport.Range today = new UsageReport.Range(null, UsageReport.DAY, System.currentTimeMillis(), ZoneId.systemDefault());
-        query(today.recentDays(30).from - Analysis.MAX_GAP, today.to, rows -> new Comparison(rows, today), callback);
+        query(db -> new Comparison(reportReadings(db, today.recentDays(30).from, today.to), today), callback);
     }
     interface UsageCallback {
         void accept(UsageReport report, DailyReport daily, boolean unavailable);
@@ -303,12 +356,12 @@ final class Journal extends SQLiteOpenHelper {
     private static final class LegacyGap {
         final long id;
         final Sample before, after;
-        final String previous;
+        final ForegroundActivity previous;
         LegacyGap(Cursor c) {
             id = c.getLong(0);
             before = sample(c, 1);
             after = sample(c, 10);
-            previous = c.getString(19);
+            previous = c.isNull(19) ? null : new ForegroundActivity(c.getString(19), null);
         }
     }
     private List<LegacyGap> legacyGaps(SQLiteDatabase db, UsageReport.Range range) {
@@ -361,8 +414,7 @@ final class Journal extends SQLiteOpenHelper {
                 capture.flush(db);
                 // One snapshot for both periods. Only query application names and spans for the selection.
                 long start = range.daily ? range.previousWeek().from : range.from;
-                List<Sample> rows = readings(db, start - GapRecovery.LIMIT,
-                        Math.min(System.currentTimeMillis(), range.to + GapRecovery.LIMIT));
+                List<Sample> rows = reportReadings(db, start, range.to);
                 UsageReport report = new UsageReport(range, rows, spans(db, range, false));
                 if (report.longGaps > 0) report.pendingGaps = legacyGaps(db, range).size();
                 for (UsageReport.App entry : report.apps) entry.label = capture.label(entry.pkg);

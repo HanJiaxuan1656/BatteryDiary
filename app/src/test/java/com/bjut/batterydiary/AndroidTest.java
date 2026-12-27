@@ -103,6 +103,12 @@ public class AndroidTest {
         await(() -> result.get() != null);
         return result.get();
     }
+    private String history() throws Exception {
+        AtomicReference<String> result = new AtomicReference<>();
+        journal.diagnostics(Journal.MAX_EVENTS, result::set);
+        await(() -> result.get() != null);
+        return result.get();
+    }
     private View find(View v, String target) { return find(v, target, false); }
     private View find(View v, String target, boolean exact) {
         if (v instanceof TextView) {
@@ -205,6 +211,7 @@ public class AndroidTest {
     }
     @Test public void failedRestoreRollsBackBothTablesThenValidRestoreReplacesThem() throws Exception {
         long now = System.currentTimeMillis();
+        journal.event("恢复前的诊断");
         journal.add(new Sample(now-120000, 81, 0, 310, 3900, 30, 3000000, true, Sample.UNLOCKED));
         assertEquals(1, read().size());
         SQLiteDatabase db = journal.getWritableDatabase();
@@ -221,6 +228,7 @@ public class AndroidTest {
         await(() -> result.get() != null);
         assertFalse(result.get());
         assertFalse(journal.restoring());
+        assertTrue(history().contains("恢复前的诊断"));
         assertEquals(45, read().get(0).level);
         assertEquals("example.current", db.compileStatement("SELECT pkg FROM foreground").simpleQueryForString());
         db.execSQL("DROP TRIGGER fail");
@@ -231,6 +239,97 @@ public class AndroidTest {
         assertEquals(81, read().get(0).level);
         assertEquals("example.old", db.compileStatement("SELECT pkg FROM foreground").simpleQueryForString());
         assertEquals(1, db.compileStatement("SELECT recovered FROM foreground").simpleQueryForLong());
+        assertTrue(history().isEmpty());
+    }
+    @Test public void versionThreeKeepsBatteryAndAppTimeAndAddsBoundedLocalHistory() throws Exception {
+        long now = System.currentTimeMillis();
+        journal.add(videoSample(now - min, 78, true));
+        assertEquals(1, read().size());
+        SQLiteDatabase db = journal.getWritableDatabase();
+        db.execSQL("INSERT INTO foreground VALUES(?,?,?,0)", new Object[]{now-min, now, "example.keep"});
+        db.execSQL("DROP TABLE sampling_event");
+        db.setVersion(3);
+        journal.close();
+        assertEquals(78, read().get(0).level);
+        assertTrue(history().isEmpty());
+        db = journal.getWritableDatabase();
+        assertEquals(4, db.getVersion());
+        assertEquals("example.keep", db.compileStatement("SELECT pkg FROM foreground").simpleQueryForString());
+        db.execSQL("INSERT INTO sampling_event VALUES(?, 'expired')", new Object[]{now - 8*Analysis.DAY});
+        journal.event("retained");
+        assertFalse(history().contains("expired"));
+        assertTrue(history().contains("retained"));
+        db.beginTransaction();
+        try {
+            for (int i=0; i<Journal.MAX_EVENTS; ++i) {
+                db.execSQL("INSERT INTO sampling_event VALUES(?, 'test')", new Object[]{now});
+            }
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+        journal.event("latest");
+        String[] entries = history().split("\n");
+        assertEquals(Journal.MAX_EVENTS, entries.length);
+        assertTrue(entries[0].endsWith("latest"));
+        assertEquals(Journal.MAX_EVENTS, db.compileStatement("SELECT count(*) FROM sampling_event").simpleQueryForLong());
+    }
+    @Test public void diagnosticFailuresDoNotBlockSampling() throws Exception {
+        SQLiteDatabase db = journal.getWritableDatabase();
+        db.execSQL("CREATE TRIGGER reject_log BEFORE INSERT ON sampling_event BEGIN SELECT RAISE(ABORT, 'test'); END");
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(), 0, 1);
+            assertEquals(1, read().size());
+            assertTrue(history().isEmpty());
+            assertFalse(journal.error);
+            assertFalse(RecorderService.diagnostics().contains("写入失败"));
+        } finally {
+            service.onDestroy();
+            db.execSQL("DROP TRIGGER reject_log");
+        }
+    }
+    @Test public void stoppedRecorderExportsOnlyDiagnosticsThroughDocumentPicker() throws Exception {
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(), 0, 1);
+            RecorderService.stopRecording(app);
+        } finally { service.onDestroy(); }
+        read();
+        journal.close();
+        assertTrue(history().contains("手动停止记录"));
+        long now = System.currentTimeMillis();
+        journal.getWritableDatabase().execSQL("INSERT INTO foreground VALUES(?,?,?,0)",
+                new Object[]{now-min, now, "example.private"});
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        screen.get().navigate(4);
+        click("后台采样诊断");
+        AlertDialog diagnosis = ShadowAlertDialog.getLatestAlertDialog();
+        await(() -> shadowOf(diagnosis).getMessage().toString().contains("手动停止记录"));
+        diagnosis.getButton(AlertDialog.BUTTON_NEUTRAL).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        AlertDialog explain = ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(shadowOf(explain).getMessage().toString().contains("不含应用包名"));
+        explain.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        Intent create = shadowOf(app).getNextStartedActivity();
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, create.getAction());
+        assertEquals("text/plain", create.getType());
+        assertTrue(create.getStringExtra(Intent.EXTRA_TITLE).endsWith("-diagnostics.txt"));
+        android.net.Uri uri = android.net.Uri.parse("content://documents/diagnostics");
+        java.io.ByteArrayOutputStream txt = new java.io.ByteArrayOutputStream();
+        shadowOf(app.getContentResolver()).registerOutputStream(uri, txt);
+        screen.get().onActivityResult(DiaryFiles.DIAGNOSTICS, -1, new Intent().setData(uri));
+        await(() -> !ShadowAlertDialog.getLatestAlertDialog().isShowing());
+        String exported = txt.toString("UTF-8");
+        assertTrue(exported.contains(BuildConfig.VERSION_NAME));
+        assertTrue(exported.contains("连续记录未运行"));
+        assertTrue(exported.contains("电池优化"));
+        assertTrue(exported.indexOf("手动停止记录") < exported.indexOf("首次保存"));
+        assertTrue(exported.contains("手动停止记录"));
+        assertFalse(exported.contains("example.private"));
+        assertFalse(exported.contains(app.getPackageName()));
+        assertFalse(RecorderService.running());
+        RecorderService.clearHistory(app);
+        assertTrue(history().isEmpty());
     }
     @Test public void restoreAndRecorderAreMutuallyExclusive() throws Exception {
         Sample row = Battery.from(app, reading(56, 0), true).value;
@@ -456,6 +555,34 @@ public class AndroidTest {
             assertEquals(Sample.LOCKED, read().get(1).screen);
         } finally { service.onDestroy(); }
     }
+    @Test public void openingAppDoesNotHideMissedTicksOrPostponeNextAutomaticSave() throws Exception {
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(), 0, 1);
+            assertEquals(1, read().size());
+            assertTrue(RecorderService.recordingStatus().contains("等待首次自动采样"));
+            // 直接调用 onStart 的采样入口。Robolectric 重建窗口或 idleFor 会重置模拟的休眠时间。
+            ShadowSystemClock.simulateDeepSleep(java.time.Duration.ofMinutes(4));
+            RecorderService.checkpoint();
+            assertEquals(2, read().size());
+            assertTrue(RecorderService.diagnostics(), RecorderService.recordingStatus().contains("采样延迟"));
+            assertTrue(RecorderService.diagnostics().contains("最近自动采样（已保存）：暂无"));
+            assertTrue(history().contains("延迟后保存现场读数"));
+            // 与上一次界面读数相隔不到一分钟，但后台的分钟广播已到期。
+            ShadowSystemClock.simulateDeepSleep(java.time.Duration.ofSeconds(1));
+            app.sendBroadcast(new Intent(Intent.ACTION_TIME_TICK));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(3, read().size());
+            assertTrue(RecorderService.diagnostics().contains("系统分钟广播"));
+            screen = Robolectric.buildActivity(MainActivity.class).setup();
+            shows("记录正常");
+            draw("sampling-ok");
+            assertTrue(find(content(), "记录正常").performClick());
+            AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+            assertTrue(shadowOf(dialog).getMessage().toString().contains("记录正常"));
+            dialog.dismiss();
+        } finally { service.onDestroy(); }
+    }
     @Test public void failedInsertRemainsVisibleAfterNextSuccessAndClearsWithSession() throws Exception {
         SQLiteDatabase db = journal.getWritableDatabase();
         db.execSQL("CREATE TRIGGER reject_reading BEFORE INSERT ON reading BEGIN SELECT RAISE(ABORT, 'test'); END");
@@ -464,6 +591,7 @@ public class AndroidTest {
             service.onStartCommand(new Intent(), 0, 1);
             assertTrue(read().isEmpty());
             assertTrue(RecorderService.diagnostics().contains("最近写入失败"));
+            assertTrue(RecorderService.recordingStatus().contains("写入失败"));
             db.execSQL("DROP TRIGGER reject_reading");
             app.sendStickyBroadcast(reading(73, 0));
             shadowOf(Looper.getMainLooper()).idle();
@@ -472,8 +600,11 @@ public class AndroidTest {
             assertTrue(stored.get(0).boundary);
             assertFalse(RecorderService.diagnostics().contains("最近写入：暂无"));
             assertTrue(RecorderService.diagnostics().contains("最近写入失败"));
+            assertTrue(history().contains("电池读数写入失败"));
+            assertTrue(history().contains("写入恢复"));
             RecorderService.clearHistory(app);
             assertFalse(RecorderService.diagnostics().contains("最近写入失败"));
+            assertTrue(history().isEmpty());
         } finally {
             db.execSQL("DROP TRIGGER IF EXISTS reject_reading");
             service.onDestroy();
@@ -671,6 +802,46 @@ public class AndroidTest {
     }
     @Test public void overviewSummarizesWithoutUsagePermissionAndLinksToToday() throws Exception {
         summaryScreen("today");
+    }
+    @Test public void sharedReportBoundsCountLongInterruptionsWithoutExtendingTrends() throws Exception {
+        UsageReport.Range today = new UsageReport.Range(null, UsageReport.DAY, System.currentTimeMillis(), ZoneId.systemDefault());
+        long first = today.from - 12*Analysis.DAY, last = today.to;
+        journal.add(videoSample(first, 87, true));
+        journal.add(videoSample(last, 60, false));
+        UsageReport.Range old = new UsageReport.Range(today.first.minusDays(2), UsageReport.DAY, today.to, today.zone);
+        UsageReport r = report(old);
+        assertEquals(old.to - old.from, r.interruptedTime);
+        assertEquals(0, r.longGaps);
+        assertEquals(0, r.total.covered);
+        assertEquals(0, r.total.drop, 0);
+        assertEquals(0, r.recordingCoverage(), 0);
+        AtomicReference<Journal.Overview> home = new AtomicReference<>();
+        AtomicReference<Journal.Comparison> compare = new AtomicReference<>();
+        journal.overview(6*Analysis.HOUR, home::set);
+        journal.compare(compare::set);
+        await(() -> home.get() != null && compare.get() != null);
+        assertEquals(1, home.get().recent.size());
+        assertEquals(last - today.from, home.get().today.interruptedTime);
+        assertEquals(home.get().today.interruptedTime, report(today).interruptedTime);
+        assertEquals(last - today.recentDays(7).from, compare.get().week.interruptedTime);
+        assertEquals(last - first, compare.get().month.interruptedTime);
+    }
+    @Test public void delayedScreenOffSamplesKeepFullCoverageAndShowLongestInterval() throws Exception {
+        long t = yesterday().from + 3*Analysis.HOUR;
+        long[] offsets = {0, min, 6*min + 53000, 10*min};
+        for (long offset : offsets) journal.add(new Sample(t+offset, 72, 0, 300, 3800, 0, 0, offset==0, Sample.OFF));
+        read();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("分析"); shows("按日"); click("‹"); shows("开录覆盖率 100.0%");
+        shows("延迟 2 次  ·  中断 0 次");
+        assertTrue(find(content(), "采样详情").performClick());
+        AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+        String detail = shadowOf(dialog).getMessage().toString();
+        assertTrue(detail.contains("最长间隔：5 分 53 秒"));
+        assertTrue(detail.contains("起点状态：息屏 · 未接电"));
+        assertTrue(detail.contains("其中 2 次开始时未接电且息屏"));
+        assertTrue(detail.contains("2 次，共 9 分钟"));
+        dialog.dismiss();
     }
     @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-xhdpi")
     public void overnightSleepGapDoesNotBecomeStandbyOrAppLoss() throws Exception {
@@ -918,6 +1089,7 @@ public class AndroidTest {
             db.execSQL("DROP TABLE IF EXISTS reading");
             db.execSQL("DROP TABLE IF EXISTS foreground");
             db.execSQL("DROP TABLE IF EXISTS legacy_gap");
+            db.execSQL("DROP TABLE IF EXISTS sampling_event");
             db.execSQL("CREATE TABLE reading(time INTEGER,level INTEGER,source INTEGER,temp INTEGER,mv INTEGER,ua INTEGER,uah INTEGER,boundary INTEGER)");
             db.execSQL("INSERT INTO reading VALUES(?,76,0,320,3900,10,3300000,1)", new Object[]{System.currentTimeMillis()-1000});
             db.setVersion(1);
@@ -1032,6 +1204,47 @@ public class AndroidTest {
         journal.add(videoSample(t+25*min, 71, false));
         assertEquals(4*min, report(yesterday()).total.recovered);
     }
+    @Test public void sameAppNavigationSurvivesOldActivityEventsAcrossBatchesUntilRealPause() throws Exception {
+        usageAccess(true);
+        UsageReport.Range day = yesterday();
+        long t = day.from + 9*Analysis.HOUR;
+        UsageStatsManager manager = app.getSystemService(UsageStatsManager.class);
+        String[] names = {"Home", "Player", "Home", "Home", "Player"};
+        int[] types = {UsageEvents.Event.ACTIVITY_RESUMED, UsageEvents.Event.ACTIVITY_RESUMED,
+                UsageEvents.Event.ACTIVITY_PAUSED, UsageEvents.Event.ACTIVITY_STOPPED, UsageEvents.Event.ACTIVITY_PAUSED};
+        int[] offsets = {0, 9, 10, 11, 25};
+        for (int i=0; i<types.length; ++i) {
+            shadowOf(manager).addEvent(EventBuilder.buildEvent().setPackage("example.video").setClass(names[i])
+                    .setTimeStamp(t+offsets[i]*min).setEventType(types[i]).build());
+        }
+        event("example.chat", t+26*min, UsageEvents.Event.ACTIVITY_RESUMED);
+        event("example.video", t+27*min, UsageEvents.Event.ACTIVITY_STOPPED);
+        for (int i=0; i<=30; ++i) journal.add(videoSample(t+i*min, 80-i/6, i==0));
+        journal.finishUsage();
+        UsageReport r = report(day);
+        assertEquals(29*min, r.identified);
+        assertEquals(0, r.total.recovered);
+        assertEquals(25*min, r.apps.get(0).used);
+        assertEquals(1, r.apps.get(0).groups.size());
+        assertEquals(4*min, r.apps.get(1).used);
+    }
+    @Test public void quickUnlockAndRegrantNeverResurrectAPreviousForegroundActivity() throws Exception {
+        usageAccess(true);
+        UsageReport.Range day = yesterday();
+        long t = day.from + 9*Analysis.HOUR;
+        event("example.before", t, UsageEvents.Event.ACTIVITY_RESUMED);
+        journal.add(videoSample(t, 80, true));
+        journal.add(new Sample(t+15000, 80, 0, 300, 3800, 0, 0, false, Sample.LOCKED));
+        journal.add(videoSample(t+30000, 80, false));
+        journal.add(videoSample(t+min, 80, false));
+        assertEquals(15000, report(day).identified);
+        journal.usagePermissionChanged();
+        event("example.whileDisabled", t+min+5000, UsageEvents.Event.ACTIVITY_RESUMED);
+        journal.add(videoSample(t+min+10000, 80, false));
+        event("example.current", t+min+20000, UsageEvents.Event.ACTIVITY_RESUMED);
+        journal.add(videoSample(t+2*min, 80, false));
+        assertEquals(15000+40000, report(day).identified);
+    }
     @Test public void recoveryIgnoresDelayedStopFromAnotherActivityOfTheSameApp() throws Exception {
         usageAccess(true);
         long t = yesterday().from + 9*Analysis.HOUR;
@@ -1083,6 +1296,7 @@ public class AndroidTest {
         SQLiteDatabase db = journal.getWritableDatabase();
         try {
             db.execSQL("DROP TABLE legacy_gap");
+            db.execSQL("DROP TABLE sampling_event");
             db.execSQL("DROP TABLE foreground");
             db.execSQL("CREATE TABLE foreground (begin_ms INTEGER, end_ms INTEGER, pkg TEXT)");
             db.execSQL("CREATE INDEX foreground_time ON foreground(end_ms)");
@@ -1137,6 +1351,10 @@ public class AndroidTest {
         try {
             assertEquals(android.app.Service.START_STICKY, restarted.onStartCommand(null, 0, 3));
             assertTrue(read().get(oldCount).boundary);
+            String entries = history();
+            assertTrue(entries.contains("系统重建"));
+            assertTrue(entries.contains("开启记录"));
+            assertFalse(RecorderService.diagnostics().contains("开启记录"));
             assertEquals(android.app.Service.START_NOT_STICKY, restarted.onStartCommand(
                     new Intent("com.bjut.batterydiary.STOP"), 0, 4));
             assertNull(guard());

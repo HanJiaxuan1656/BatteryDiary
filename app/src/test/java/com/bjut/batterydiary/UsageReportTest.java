@@ -109,6 +109,10 @@ public class UsageReportTest {
         UsageReport report = new UsageReport(firstHour, rows,
                 Collections.singletonList(new Span(ZERO, firstHour.to, "game")));
         assertEquals(50, report.coverage(), .001);
+        assertEquals(55*MINUTE, report.recordingTime());
+        assertEquals(30*MINUTE, report.delayedTime);
+        assertEquals(25*MINUTE, report.interruptedTime);
+        assertEquals(100d*30/55, report.recordingCoverage(), .001);
         assertEquals(1, report.longGaps);
         assertEquals(6, report.gapNetDrop);
         assertEquals(4, report.total.drop, .001);
@@ -116,6 +120,38 @@ public class UsageReportTest {
         assertEquals(30*MINUTE, report.identified);
         assertEquals(8, report.total.litRate(), .001);
         assertTrue(Double.isNaN(UsageReport.summary(new Range(null, DAY, ZERO, ZONE), rows).coverage()));
+    }
+    @Test public void recordingCoverageExcludesTimeBeforeStartAndIgnoresSinglePointSessions() {
+        Range evening = new Range(null, DAY, ZERO + 21*Analysis.HOUR, ZONE);
+        long start = evening.to - Analysis.HOUR;
+        List<Sample> rows = new ArrayList<>();
+        rows.add(s(NINE, 90, Sample.OFF, 0, true));
+        rows.add(s(start, 60, Sample.UNLOCKED, 0, true));
+        assertTrue(Double.isNaN(UsageReport.summary(evening, rows).recordingCoverage()));
+        for (int i=1; i<=60; ++i) rows.add(on(start + i*MINUTE, 60));
+        UsageReport r = UsageReport.summary(evening, rows);
+        assertEquals(100, r.recordingCoverage(), .0001);
+        assertEquals(100d/21, r.coverage(), .0001);
+        assertEquals(Analysis.HOUR, r.recordingTime());
+        assertEquals(0, r.interruptedTime + r.delayedTime);
+    }
+    @Test public void cadenceUsesOriginalSpacingButClipsDurationsAtMidnightAndSkipsRestarts() {
+        List<Sample> rows = Arrays.asList(on(ZERO-10*MINUTE, 80), on(ZERO+10*MINUTE, 79),
+                on(ZERO+13*MINUTE, 79), on(ZERO+15*MINUTE, 78),
+                s(NINE, 72, Sample.UNLOCKED, 0, true), on(NINE+15*MINUTE, 71));
+        UsageReport r = report(rows, new Span(ZERO, ZERO+10*MINUTE, "video", true));
+        assertEquals(10*MINUTE, r.interruptedTime);
+        assertEquals(18*MINUTE, r.delayedTime);
+        assertEquals(1, r.interruptions);
+        assertEquals(2, r.delays);
+        assertSame(rows.get(0), r.longestFrom);
+        assertSame(rows.get(1), r.longestTo);
+        assertEquals(20*MINUTE, r.total.covered);
+        assertEquals(30*MINUTE, r.recordingTime());
+        assertEquals(100d*20/30, r.recordingCoverage(), .001);
+        assertEquals(0, r.longGaps);
+        assertEquals(0, r.gapNetDrop);
+        assertEquals(10*MINUTE, r.total.recovered);
     }
     @Test public void recoveryCountsTimeButNeverLossOrCoverageAndCannotDoubleCount() {
         long start = NINE + 5*MINUTE, end = NINE + 30*MINUTE;

@@ -159,10 +159,20 @@ final class UsageReport {
     int longGaps, gapNetDrop, pendingGaps;
     int lastGapFromLevel, lastGapToLevel;
     long gapDuration, lastGapStart, lastGapEnd, lastSample;
+    // Durations, not counts: a burst of duplicate readings cannot dilute a long delay.
+    long delayedTime, interruptedTime;
+    // 包括与范围部分重叠的间隔。longGaps 只用于首尾都在范围内的电量变化。
+    int delays, offBatteryDelays, interruptions;
+    Sample longestFrom, longestTo;
 
     double coverage() {
         long elapsed = range.to - range.from;
         return elapsed > 0 ? 100d * total.covered / elapsed : Double.NaN;
+    }
+
+    long recordingTime() { return total.covered + interruptedTime; }
+    double recordingCoverage() {
+        return recordingTime() == 0 ? Double.NaN : 100d * total.covered / recordingTime();
     }
 
     static UsageReport summary(Range range, List<Sample> samples) {
@@ -212,6 +222,20 @@ final class UsageReport {
             }
             long start = Math.max(highWater, a.time), end = Math.min(range.to, b.time);
             if (end <= start) continue;
+            // Count only the overlap with this day/night. Classify by the original spacing,
+            // even if midnight splits a long interruption into two short pieces.
+            if (gap) {
+                interruptions++;
+                interruptedTime += end - start;
+            } else if (b.time - a.time >= Analysis.DELAYED) {
+                delays++;
+                if (a.screen == Sample.OFF && !a.plugged()) offBatteryDelays++;
+                delayedTime += end - start;
+            }
+            if (longestFrom == null || b.time - a.time > longestTo.time - longestFrom.time) {
+                longestFrom = a;
+                longestTo = b;
+            }
             // Never spread a net meter change across a gap, even when app events survived.
             if (gap && start == a.time && end == b.time) {
                 longGaps++;

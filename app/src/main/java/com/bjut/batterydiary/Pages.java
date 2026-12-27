@@ -78,7 +78,7 @@ final class Pages {
         TextView volts = ui.metric(metrics, "电压");
         TextView watts = ui.metric(metrics, "净功率");
         app.controls(body, 12);
-        if (today.total.hasData() || today.longGaps > 0 || night.total.offBattery > 0 || night.longGaps > 0) {
+        if (today.total.hasData() || today.interruptedTime > 0 || night.total.offBattery > 0 || night.interruptedTime > 0) {
             dailySummary(today, night, openToday);
         }
         LinearLayout history = ui.card(body, 12);
@@ -141,25 +141,27 @@ final class Pages {
             ui.metric(stats, "累计掉电").setText(t.covered == 0 ? "—" : pct(t.drop));
             ui.metric(stats, "亮屏掉电率").setText(rate(t.litRate()));
             ui.add(card, stats, 12);
-            ui.add(card, ui.note("今日电池采样覆盖率 " + coverage(today)), 10);
             if (t.recovered > 0) ui.add(card, ui.note(recoveryNote(t)), 4);
-        } else if (today.longGaps == 0) ui.add(card, ui.note("今天还没有连续采样。"), 8);
-        if (today.longGaps > 0) {
-            ui.add(card, ui.note("今天有 " + today.longGaps + " 段采样中断，共 " + time(today.gapDuration)
-                    + "。点此查看详情。"), 6);
+        } else if (today.recordingTime() == 0) ui.add(card, ui.note("今天还没有连续采样。"), 8);
+        if (today.recordingTime() > 0) {
+            ui.add(card, ui.note("有效记录 " + time(t.covered) + "  ·  开录覆盖率 " + recordingCoverage(today)), 10);
+            if (today.interruptedTime > 0) ui.add(card, ui.note("今日采样中断 " + time(today.interruptedTime)
+                    + "，点此查看详情。"), 6);
         }
-        if (night.total.offBattery == 0 && night.longGaps == 0) return;
+        if (night.total.offBattery == 0 && night.interruptedTime == 0) return;
         ui.divider(card, 10);
         String period = date(night.range.from, "HH:mm") + " – " + date(night.range.to, "HH:mm");
         LinearLayout nightTitle = ui.row();
         ui.weight(nightTitle, ui.text("昨夜待机  ·  " + period, 14, ui.ink, true));
-        nightTitle.addView(ui.text("覆盖 " + coverage(night), 12, ui.muted, false));
+        nightTitle.addView(ui.text("时段覆盖 " + coverage(night), 12, ui.muted, false));
         ui.add(card, nightTitle, 10);
         if (night.total.offBattery > 0) {
             ui.add(card, ui.note("未接电息屏 " + time(night.total.offBattery)
                     + "，期间掉电 " + pct(night.total.offDrop)), 4);
         }
         if (night.longGaps > 0) ui.add(card, ui.note(gapNote(night)), 4);
+        if (night.interruptedTime > night.gapDuration) ui.add(card, ui.note("含跨时段缺口，昨夜共中断 "
+                + time(night.interruptedTime) + "。"), 4);
     }
 
     void trends() {

@@ -19,6 +19,7 @@ final class BackgroundGuide {
     private final MainActivity app;
     private final Ui ui;
     private final Boolean restricted, exempt, saver;
+    private final boolean enhanced;
 
     BackgroundGuide(MainActivity app, Ui ui) {
         this.app = app;
@@ -27,6 +28,7 @@ final class BackgroundGuide {
                 app.getSystemService(ActivityManager.class).isBackgroundRestricted());
         exempt = check(() -> app.getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(app.getPackageName()));
         saver = check(() -> app.getSystemService(PowerManager.class).isPowerSaveMode());
+        enhanced = RecorderService.prefs(app).getBoolean(RecorderService.CHARGE_GUARD_KEY, false);
     }
 
     private static Boolean check(BooleanSupplier query) {
@@ -41,7 +43,7 @@ final class BackgroundGuide {
     String hint() {
         if (Boolean.TRUE.equals(restricted)) return "系统已限制后台活动";
         if (Boolean.TRUE.equals(saver)) return "省电模式可能延迟采样";
-        return "锁屏或切换应用后漏记？";
+        return "设备唤醒时约每分钟采样";
     }
 
     void render(LinearLayout body) {
@@ -100,16 +102,27 @@ final class BackgroundGuide {
         return "在手机设置中搜索“后台运行”“应用耗电管理”或“启动管理”，允许本应用在后台活动。也可长按应用图标，进入“应用信息 → 电池”。";
     }
 
-    void diagnostics(boolean showGuide) {
-        String status = "省电模式：" + state(saver, "开启", "关闭")
+    String snapshot() {
+        return RecorderService.diagnostics() + "\n充电时加强采样：" + (enhanced ? "开启" : "关闭")
+                + "\n\n省电模式：" + state(saver, "开启", "关闭")
                 + "\n电池优化：" + state(exempt, "已豁免", "未豁免")
                 + "\n系统后台限制：" + state(restricted, "受限", "未报告限制");
+    }
+
+    void diagnostics(boolean showGuide) {
+        String message = snapshot() + "\n\n深度休眠时采样可能变慢。以上是当前状态，不能排除厂商限制。"
+                + (enhanced ? "" : "息屏充电时常漏采，可在设置中开启“充电时加强采样”。");
         AlertDialog.Builder dialog = new AlertDialog.Builder(app).setTitle("后台采样诊断")
-                .setMessage(RecorderService.diagnostics() + "\n\n" + status
-                        + "\n\n以上是当前状态，不能排除厂商限制。息屏充电时常漏采，可在电池日记设置中开启“充电时加强采样”。")
+                .setMessage(message)
+                .setNeutralButton("导出诊断", (d, i) -> app.exportDiagnostics())
                 .setNegativeButton("关闭", null);
         if (showGuide) dialog.setPositiveButton("后台记录设置", (d, i) -> app.backgroundSettings());
-        dialog.show();
+        AlertDialog shown = dialog.show();
+        Journal.get(app).diagnostics(12, history -> {
+            if (!shown.isShowing() || app.isFinishing() || app.isDestroyed()) return;
+            shown.setMessage(message + "\n\n近 7 天关键事件（最近 12 条）\n" + (history == null ? "读取失败"
+                    : history.isEmpty() ? "暂无记录" : history));
+        });
     }
 
     private Intent appInfo() {

@@ -10,7 +10,7 @@ import static com.bjut.batterydiary.Analysis.MINUTE;
 /** A single, service-scoped fallback. It cannot start the recorder or replay missed ticks. */
 final class SamplingGuard {
     static final String TAG = "BatteryDiary:sample";
-    private static final long DELAY = 3 * MINUTE, WINDOW = 10 * MINUTE;
+    private static final long DELAY = Analysis.DELAYED, WINDOW = 10 * MINUTE;
     private final AlarmManager alarms;
     private final Handler handler;
     private final Runnable sample;

@@ -45,14 +45,48 @@ public class AnalysisTest {
     }
     @Test public void diagnosticsUseMonotonicClocksAndKeepAutomaticReadingAcrossCheckpoints() {
         SamplingStats stats = new SamplingStats();
-        stats.record(DAY, 2*MINUTE, MINUTE, "定时采样", false);
-        stats.record(DAY + HOUR, 3*MINUTE, 2*MINUTE, "界面切换", true); // Wall clock jumped.
+        stats.saved(stats.record(DAY, 2*MINUTE, MINUTE, "定时采样", false), false, DAY);
+        stats.saved(stats.record(DAY + HOUR, 3*MINUTE, 2*MINUTE, "界面切换", true), false, DAY + HOUR); // Wall clock jumped.
         assertFalse(stats.summary().contains("最近一次间隔"));
-        stats.record(DAY + HOUR + 17*MINUTE, 20*MINUTE, 7*MINUTE, "界面切换", true);
+        stats.saved(stats.record(DAY + HOUR + 17*MINUTE, 20*MINUTE, 7*MINUTE, "界面切换", true), false, DAY + HOUR + 17*MINUTE);
         assertTrue(stats.summary().contains("定时采样"));
         assertTrue(stats.summary().contains("间隔 17 分钟，其中系统深度休眠约 12 分钟"));
-        stats.record(DAY + HOUR + 21*MINUTE, 24*MINUTE, 11*MINUTE, "系统分钟广播", false);
+        stats.saved(stats.record(DAY + HOUR + 21*MINUTE, 24*MINUTE, 11*MINUTE, "系统分钟广播", false), false, DAY + HOUR + 21*MINUTE);
         assertTrue(stats.summary().contains("间隔 4 分钟，其中系统深度休眠约 0 分钟"));
+    }
+    @Test public void freshnessDependsOnSavedAutomaticReadingsNotUiOrQueueCompletionTime() {
+        SamplingStats stats = new SamplingStats();
+        SamplingStats.Reading first = stats.record(DAY, MINUTE, MINUTE, "定时采样", false);
+        assertTrue(stats.status(MINUTE).contains("等待"));
+        stats.saved(first, false, DAY + 2*MINUTE);
+        assertTrue(stats.status(3*MINUTE).contains("记录正常"));
+        assertTrue(stats.status(4*MINUTE).contains("采样延迟"));
+        assertTrue(stats.status(16*MINUTE).contains("采样延迟"));
+        stats.saved(stats.record(DAY + HOUR, 17*MINUTE, MINUTE, "界面切换", true), false, DAY + HOUR);
+        assertTrue(stats.status(17*MINUTE).contains("采样中断"));
+        assertTrue(stats.due(17*MINUTE));
+        SamplingStats.Reading retry = stats.record(DAY + HOUR + 1, 18*MINUTE, 2*MINUTE, "定时采样", false);
+        assertTrue(stats.status(18*MINUTE).contains("中断"));
+        stats.failed(DAY + HOUR + 2);
+        assertTrue(stats.status(18*MINUTE).contains("写入失败"));
+        stats.saved(retry, false, DAY + HOUR + 5*MINUTE);
+        assertTrue(stats.status(23*MINUTE).contains("采样延迟"));
+    }
+    @Test public void diagnosticsDeduplicateRepeatedFailuresAndRoutineSaves() {
+        SamplingStats stats = new SamplingStats();
+        assertTrue(stats.invalidReading());
+        assertFalse(stats.invalidReading());
+        assertTrue(stats.status(0).contains("无法读取"));
+        for (int i=0; i<=62; ++i) {
+            long t = i * MINUTE;
+            SamplingStats.Reading r = stats.record(DAY+t, t, t, "定时采样", false);
+            String event = stats.saved(r, i>=62, DAY+t);
+            if (i == 0 || i == 60 || i == 62) assertNotNull(event);
+            else assertNull(event);
+        }
+        assertTrue(stats.failed(2*DAY));
+        assertFalse(stats.failed(2*DAY));
+        assertTrue(stats.invalidReading());
     }
     @Test public void restartSleepClockReversalAndUnplugBreakHistory() {
         List<Sample> input = Arrays.asList(point(0, 15, 1, 0), point(1, 16, 2, 0),

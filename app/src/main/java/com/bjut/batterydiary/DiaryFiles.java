@@ -9,12 +9,13 @@ import android.widget.Toast;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /** Storage Access Framework: the user selects a single document, never a directory. */
 final class DiaryFiles {
-    static final int CSV = 101, BACKUP = 102, RESTORE = 103;
+    static final int CSV = 101, BACKUP = 102, RESTORE = 103, DIAGNOSTICS = 104;
     private static final ExecutorService FILES = Executors.newSingleThreadExecutor();
     private final MainActivity app;
     private final Journal journal;
@@ -26,13 +27,15 @@ final class DiaryFiles {
     }
     void menu() {
         dialog = new AlertDialog.Builder(app).setTitle("导出与备份")
-                .setItems(new String[]{"导出电池采样 CSV", "备份电池日记", "从备份恢复"},
+                .setItems(new String[]{"导出电池采样 CSV", "备份电池日记", "从备份恢复", "导出采样诊断 TXT"},
                         (d, index) -> explain(CSV + index)).setNegativeButton("取消", null).show();
     }
+    void exportDiagnostics() { explain(DIAGNOSTICS); }
     private void explain(int action) {
         boolean restore = action == RESTORE;
         if (restore && RecorderService.running()) { message("请先关闭连续记录，再恢复日记。"); return; }
         String detail = action == CSV ? "导出近 30 天的采样和屏幕状态，不含应用包名。CSV 用于表格分析，不能用于恢复。"
+                : action == DIAGNOSTICS ? "导出当前采样状态、系统省电状态及近 7 天关键事件，含时间和接电状态，不含应用包名、使用内容或设备标识。请在分享前检查文件。"
                 : restore ? "选择可信的 .bdj 备份。将先校验文件并预览可恢复的数据，确认前不会覆盖日记。"
                 : "备份近 30 天的电池采样、屏幕状态及已记录的前台应用包名和时段。不含设置和授权。文件未加密，请妥善保管。";
         if (!restore) detail += "\n\n如选择云盘，文件可能由该服务上传。建议选择本机存储。";
@@ -43,17 +46,27 @@ final class DiaryFiles {
     private void pick(int action) {
         boolean restore = action == RESTORE;
         Intent intent = new Intent(restore ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_CREATE_DOCUMENT)
-                .addCategory(Intent.CATEGORY_OPENABLE).setType(restore ? "*/*" : action == CSV ? "text/csv" : "application/octet-stream");
+                .addCategory(Intent.CATEGORY_OPENABLE).setType(restore ? "*/*" : action == CSV ? "text/csv"
+                        : action == DIAGNOSTICS ? "text/plain" : "application/octet-stream");
         if (!restore) intent.putExtra(Intent.EXTRA_TITLE, "BatteryDiary-" + Ui.date(System.currentTimeMillis(), "yyyyMMdd-HHmmss")
-                + (action == CSV ? ".csv" : ".bdj"));
+                + (action == CSV ? ".csv" : action == DIAGNOSTICS ? "-diagnostics.txt" : ".bdj"));
         try { app.startActivityForResult(intent, action); }
         catch (ActivityNotFoundException | SecurityException e) { message("系统文件选择器不可用。"); }
     }
     void result(int action, int result, Intent data) {
-        if (action < CSV || action > RESTORE || result != Activity.RESULT_OK || app.isFinishing() || app.isDestroyed()) return;
+        if (action < CSV || action > DIAGNOSTICS || result != Activity.RESULT_OK || app.isFinishing() || app.isDestroyed()) return;
         Uri uri = data == null ? null : data.getData();
         if (uri == null || !"content".equals(uri.getScheme())) { message("无法访问所选文件。"); return; }
-        if (action == RESTORE) {
+        if (action == DIAGNOSTICS) {
+            AlertDialog saving = dialog = new AlertDialog.Builder(app).setMessage("正在导出采样诊断…")
+                    .setNegativeButton("隐藏", null).show();
+            String summary = "电池日记 v" + BuildConfig.VERSION_NAME + " · " + Ui.date(System.currentTimeMillis(), "yyyy-MM-dd HH:mm:ss Z")
+                    + "\n" + app.samplingSnapshot() + "\n\n近 7 天关键事件（新到旧）\n";
+            journal.diagnostics(Journal.MAX_EVENTS, history -> {
+                if (history == null) finish(saving, "无法读取采样诊断，未导出。");
+                else FILES.execute(() -> writeDiagnostics(uri, summary + (history.isEmpty() ? "暂无记录" : history), saving));
+            });
+        } else if (action == RESTORE) {
             if (RecorderService.running()) { message("请先关闭连续记录，再恢复日记。"); return; }
             AlertDialog check = dialog = new AlertDialog.Builder(app).setMessage("正在校验备份…")
                     .setNegativeButton("取消", null).show();
@@ -68,6 +81,16 @@ final class DiaryFiles {
                 else FILES.execute(() -> write(uri, archive, action == CSV, saving));
             });
         }
+    }
+    private void writeDiagnostics(Uri uri, String text, AlertDialog saving) {
+        try (OutputStream out = app.getContentResolver().openOutputStream(uri, "wt")) {
+            if (out == null) throw new IOException();
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException | RuntimeException e) {
+            app.runOnUiThread(() -> finish(saving, "诊断写入失败，请检查保存位置和可用空间。"));
+            return;
+        }
+        app.runOnUiThread(() -> finish(saving, "已导出采样诊断。"));
     }
     private void write(Uri uri, DiaryArchive archive, boolean csv, AlertDialog saving) {
         try (OutputStream out = app.getContentResolver().openOutputStream(uri, "wt")) {
@@ -99,7 +122,7 @@ final class DiaryFiles {
         if (app.isFinishing() || app.isDestroyed()) return;
         dialog = new AlertDialog.Builder(app).setTitle("替换当前日记？")
                 .setMessage("备份时间：" + Ui.date(archive.savedAt, "yyyy-MM-dd HH:mm") + "\n近 30 天可恢复 "
-                        + archive.rows.size() + " 条采样、" + archive.spans.size() + " 段应用记录。\n\n将替换本机全部日记，不会合并。设置和系统授权保持不变。建议先备份当前日记。")
+                        + archive.rows.size() + " 条采样、" + archive.spans.size() + " 段应用记录。\n\n将替换本机全部日记并清除采样诊断，不会合并。设置和系统授权保持不变。建议先备份当前日记。")
                 .setNegativeButton("取消", null).setPositiveButton("替换并恢复", (d, i) -> {
                     AlertDialog applying = dialog = new AlertDialog.Builder(app).setMessage("正在恢复日记…").setCancelable(false).show();
                     journal.restore(archive, ok -> finish(applying, ok ? "已恢复日记，连续记录仍关闭。"

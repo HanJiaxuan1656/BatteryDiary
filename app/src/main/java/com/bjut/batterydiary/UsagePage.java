@@ -115,8 +115,14 @@ final class UsagePage {
         metric(row, "亮屏掉电", t.covered == 0 ? "—" : pct(t.litDrop));
         metric(row, "锁屏及息屏", t.covered == 0 ? "—" : pct(t.offDrop + t.lockedDrop));
         ui.add(card, row, 10);
-        if (t.hasData() || report.longGaps > 0) {
-            ui.add(body, ui.note("电池记录覆盖率 " + coverage(report) + "  ·  有效采样 " + time(t.covered)), 10);
+        if (report.recordingTime() > 0) {
+            ui.add(body, ui.text("开录覆盖率 " + recordingCoverage(report) + "  ·  有效记录 " + time(t.covered), 14, ui.ink, true), 10);
+            ui.add(body, ui.note("时段记录覆盖率 " + coverage(report) + "  ·  开录时长 " + time(report.recordingTime())), 4);
+            String cadence = report.delays == 0 && report.interruptions == 0 ? "间隔均小于 3 分钟"
+                    : "延迟 " + report.delays + " 次  ·  中断 " + report.interruptions + " 次";
+            TextView details = button("采样详情  ·  " + cadence + "  ›", 14, () -> samplingDetails(report));
+            details.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            ui.add(body, details, 0);
             if (t.recovered > 0) ui.add(body, ui.note(recoveryNote(t)), 4);
             if (period != DAY && Double.isFinite(t.litRate())) ui.add(body, ui.note("未接电亮屏掉电 " + rate(t.litRate())), 4);
             if (t.charging > 0) ui.add(body, ui.note("接电亮屏 " + time(t.charging) + "，只计时长。"), 4);
@@ -132,8 +138,24 @@ final class UsagePage {
             if (report.pendingGaps > 0 && UsageCapture.allowed(app)) {
                 ui.add(body, button("补录缺失时长", 15, () -> confirmRecovery(report)), 4);
             }
-            ui.add(body, button("如何减少采样中断？", 14, app::backgroundSettings), 0);
         }
+        if (report.interruptedTime > report.gapDuration) ui.add(body, ui.note("中断时长含跨时段缺口，只统计落在所选时段的部分，不拆分电量。"), 4);
+        if (report.interruptedTime > 0) ui.add(body, button("如何减少采样中断？", 14, app::backgroundSettings), 0);
+    }
+    private void samplingDetails(UsageReport report) {
+        Sample a = report.longestFrom, b = report.longestTo;
+        String screen = a.screen == Sample.OFF ? "息屏" : a.screen == Sample.LOCKED ? "锁屏亮屏" : "解锁亮屏";
+        String pattern = "M/d HH:mm:ss";
+        String message = "正常（不足 3 分钟）\n" + time(report.total.covered - report.delayedTime)
+                + "\n\n延迟（3–15 分钟）\n" + report.delays + " 次，共 " + time(report.delayedTime)
+                + (report.offBatteryDelays == 0 ? "" : "\n其中 " + report.offBatteryDelays + " 次开始时未接电且息屏，系统休眠可能拉长间隔。")
+                + "\n\n中断（超过 15 分钟）\n" + report.interruptions + " 次，共 " + time(report.interruptedTime)
+                + "\n\n最长间隔：" + Ui.interval(b.time - a.time)
+                + "\n" + date(a.time, pattern) + " – " + date(b.time, pattern)
+                + "\n起点状态：" + screen + (a.plugged() ? " · 接电" : " · 未接电")
+                + "\n\n正常和延迟都计入有效记录。中断不估算掉电。跨时段的间隔按完整长度分类，累计时长只算所选部分。";
+        new AlertDialog.Builder(app).setTitle("采样详情").setMessage(message)
+                .setPositiveButton("关闭", null).show();
     }
     private void confirmRecovery(UsageReport report) {
         new AlertDialog.Builder(app).setTitle("补录" + SHORT.format(report.range.first) + "的应用时长？")
@@ -244,7 +266,7 @@ final class UsagePage {
                 ui.add(box, row, 0);
             }
         }
-        ui.add(body, ui.note("覆盖率 = 有效记录时长 ÷ 所选时段已过去的时间。停录和超过 15 分钟的间隔不计入有效记录。接电只计时长。"), 8);
+        ui.add(body, ui.note("开录覆盖率按每次记录首尾采样之间的时长计算，不含停录或重启之间的空白。时段记录覆盖率按所选时段已过去的时间计算。采样间隔不足 3 分钟为正常，3–15 分钟为延迟，两者均计为有效记录。超过 15 分钟为中断，不估算掉电。"), 8);
         ui.add(body, button("如何判断电池日记自身耗电？", 14, this::validation), 6);
     }
     private void compare() {
@@ -265,7 +287,8 @@ final class UsagePage {
             UsageReport week = comparison.week, month = comparison.month;
             compareRow(box, "", "近 7 天", "近 30 天");
             compareRow(box, "有记录天数", week.days.size()+" 天", month.days.size()+" 天");
-            compareRow(box, "记录覆盖率", coverage(week), coverage(month));
+            compareRow(box, "开录覆盖率", recordingCoverage(week), recordingCoverage(month));
+            compareRow(box, "时段记录覆盖率", coverage(week), coverage(month));
             compareRow(box, "亮屏掉电率", rate(week.total.litRate()), rate(month.total.litRate()));
             compareRow(box, "息屏掉电率", rate(week.total.offRate()), rate(month.total.offRate()));
             ui.add(box, ui.note("两个时段都包含今天。掉电率按未接电时的总掉电与对应时长计算，亮屏只算已解锁时段。亮屏不足 10 分钟、息屏不足 1 小时显示“—”。记录较少时请谨慎比较。"), 12);
