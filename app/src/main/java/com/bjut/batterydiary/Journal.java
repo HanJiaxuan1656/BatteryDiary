@@ -351,7 +351,7 @@ final class Journal extends SQLiteOpenHelper {
         query(db -> new Comparison(reportReadings(db, today.recentDays(30).from, today.to), today), callback);
     }
     interface UsageCallback {
-        void accept(UsageReport report, DailyReport daily, boolean unavailable);
+        void accept(UsageReport report, DailyReport daily, WeeklyReport weekly, boolean unavailable);
     }
     private static final class LegacyGap {
         final long id;
@@ -413,15 +413,19 @@ final class Journal extends SQLiteOpenHelper {
                 SQLiteDatabase db = open();
                 capture.flush(db);
                 // One snapshot for both periods. Only query application names and spans for the selection.
-                long start = range.daily ? range.previousWeek().from : range.from;
+                // 日报的第 7 个对照夜从前一日 23 点开始；周报只多取上一周的电池读数。
+                UsageReport.Range prior = range.weekBeforeSelection();
+                long start = range.daily ? range.night(StandbyReport.HISTORY).from
+                        : prior != null ? prior.from : range.from;
                 List<Sample> rows = reportReadings(db, start, range.to);
                 UsageReport report = new UsageReport(range, rows, spans(db, range, false));
                 if (report.longGaps > 0) report.pendingGaps = legacyGaps(db, range).size();
                 for (UsageReport.App entry : report.apps) entry.label = capture.label(entry.pkg);
                 DailyReport daily = range.daily ? new DailyReport(report, rows) : null;
+                WeeklyReport weekly = range.weekly ? new WeeklyReport(report, rows) : null;
                 boolean unavailable = capture.unavailable;
-                main.post(() -> callback.accept(report, daily, unavailable));
-            } catch (SQLiteException e) { main.post(() -> callback.accept(null, null, true)); }
+                main.post(() -> callback.accept(report, daily, weekly, unavailable));
+            } catch (SQLiteException e) { main.post(() -> callback.accept(null, null, null, true)); }
         });
     }
 }

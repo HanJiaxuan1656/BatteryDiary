@@ -50,6 +50,11 @@ final class Analysis {
         double fullCapacity() { return new ChargeRecord(this, 0).mah; }
     }
 
+    // 仅用于核对已填写的设计容量和电荷量级，并不是判断电池是否损坏的标准。
+    private static boolean matchesDesign(double mah, int design) {
+        return mah >= design * .5 && mah <= design * 1.2;
+    }
+
     /** 有充电记录不等于能估算满充容量。健康页和日记详情共用同一套判定。 */
     static final class ChargeRecord {
         enum Status { ACTIVE, TOO_SHORT, LOW_GAIN, NO_COUNTER, FLAT_COUNTER, OUTLIER,
@@ -77,7 +82,7 @@ final class Analysis {
                 } else if (!inRange(raw) || !tracksLevel(s, raw)) status = Status.OUTLIER;
                 else if (design <= 0) status = Status.NEED_DESIGN;
                 // 个别系统疑似直接返回 mAh。设计容量仅用于排除不可信的量级，不能当作实测值。
-                else if (raw < design * .5 || raw > design * 1.2) status = Status.DESIGN_MISMATCH;
+                else if (!matchesDesign(raw, design)) status = Status.DESIGN_MISMATCH;
                 else {
                     value = raw;
                     status = Status.INFERRED_MAH;
@@ -123,8 +128,11 @@ final class Analysis {
     }
 
     static final class Capacity {
-        final int count;
-        final double mah;
+        enum Confidence { INSUFFICIENT, CHECK_DESIGN, VARIABLE, INFERRED, PRELIMINARY, CONSISTENT }
+        static final int WINDOW = 10, STABLE_COUNT = 5, MAX_SPREAD = 10;
+        final int count, inferredCount;
+        final double mah, low, high, spread;
+        final Confidence confidence;
         final List<Estimate> estimates = new ArrayList<>();
         final List<ChargeRecord> charges = new ArrayList<>();
         boolean needsDesign, inferred;
@@ -133,20 +141,26 @@ final class Analysis {
 
         Capacity(List<Session> history, int design) {
             // 列表保留所有充电片段，包括正在充电、短时补电以及缺少传感器的片段。
+            int valid = 0, inferredInWindow = 0;
             for (Session s : history) {
                 if (!s.first.plugged()) continue;
                 ChargeRecord charge = new ChargeRecord(s, design);
                 charges.add(charge);
                 needsDesign |= charge.status == ChargeRecord.Status.NEED_DESIGN;
                 inferred |= charge.status == ChargeRecord.Status.INFERRED_MAH;
+                // 倒序只检查最近的达标记录，避免把历史上用过的推测单位误算进当前窗口。
+                if (valid < WINDOW && Double.isFinite(charge.mah)) {
+                    valid++;
+                    if (charge.status == ChargeRecord.Status.INFERRED_MAH) inferredInWindow++;
+                }
             }
             // Oldest first. Each point uses only the valid sessions known at that time.
-            List<Double> window = new ArrayList<>(10);
+            List<Double> window = new ArrayList<>(WINDOW);
             for (int i = charges.size()-1; i >= 0; i--) {
                 ChargeRecord charge = charges.get(i);
                 double value = charge.mah;
                 if (!Double.isFinite(value)) continue;
-                if (window.size() == 10) window.remove(0);
+                if (window.size() == WINDOW) window.remove(0);
                 window.add(value);
                 int size = window.size();
                 if (size < MIN_SESSIONS) continue;
@@ -157,6 +171,17 @@ final class Analysis {
             }
             count = window.size();
             mah = estimates.isEmpty() ? Double.NaN : estimates.get(estimates.size()-1).mah;
+            inferredCount = inferredInWindow;
+            low = count == 0 ? Double.NaN : Collections.min(window);
+            high = count == 0 ? Double.NaN : Collections.max(window);
+            spread = (high - low) * 100 / mah;
+            // 不给出虚构的概率。稳定只代表多次读数接近，不代表系统传感器准确。
+            if (count < MIN_SESSIONS) confidence = Confidence.INSUFFICIENT;
+            else if (design > 0 && !matchesDesign(mah, design)) confidence = Confidence.CHECK_DESIGN;
+            else if (spread > MAX_SPREAD) confidence = Confidence.VARIABLE;
+            else if (inferredCount > 0) confidence = Confidence.INFERRED;
+            else if (count < STABLE_COUNT) confidence = Confidence.PRELIMINARY;
+            else confidence = Confidence.CONSISTENT;
         }
 
         double percent(int designMah) {

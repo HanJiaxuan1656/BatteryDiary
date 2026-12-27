@@ -208,6 +208,38 @@ public class AnalysisTest {
         assertEquals(17*MINUTE, c.estimates.get(1).time);
         assertEquals(4750, c.mah, 0);
     }
+    @Test public void capacityConfidenceDistinguishesAmountSpreadAndUncertainUnits() {
+        Session standard = charge(20,40,10,1000000);
+        assertEquals(Capacity.Confidence.INSUFFICIENT, new Capacity(Collections.nCopies(2,standard)).confidence);
+        assertEquals(Capacity.Confidence.PRELIMINARY, new Capacity(Collections.nCopies(4,standard)).confidence);
+        assertEquals(Capacity.Confidence.CHECK_DESIGN, new Capacity(Collections.nCopies(6,standard),2500).confidence);
+        List<Session> records = new ArrayList<>(Collections.nCopies(5,standard));
+        records.add(charge(20,40,10,900000));
+        Capacity stable = new Capacity(records,5000);
+        assertEquals(10,stable.spread,.001);
+        assertEquals(4500,stable.low,.001);
+        assertEquals(5000,stable.high,.001);
+        assertEquals(Capacity.Confidence.CONSISTENT,stable.confidence);
+        records.add(milliampCharge(4900));
+        Capacity inferred = new Capacity(records,5000);
+        assertEquals(1,inferred.inferredCount);
+        assertEquals(Capacity.Confidence.INFERRED,inferred.confidence);
+        records.add(charge(20,40,10,1100000));
+        assertEquals(Capacity.Confidence.VARIABLE,new Capacity(records,5000).confidence);
+    }
+    @Test public void onlyLatestTenQualifyingSessionsAffectConfidence() {
+        List<Session> records = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            records.add(charge(20,25,10,250000));
+            records.add(charge(20,40,10,1000000));
+        }
+        records.add(milliampCharge(4000));
+        Capacity c = new Capacity(records,5000);
+        assertTrue(c.inferred);
+        assertEquals(0,c.inferredCount);
+        assertEquals(0,c.spread,0);
+        assertEquals(Capacity.Confidence.CONSISTENT,c.confidence);
+    }
     @Test public void predictsOnlyWithMeaningfulRecentDischarge() {
         Sample a = point(0, 90, 0, 0), b = point(12, 87, 0, 0);
         Session s = new Session(Arrays.asList(a, b), true);

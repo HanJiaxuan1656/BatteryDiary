@@ -7,8 +7,10 @@ final class DailyReport {
     static final int MIN_DAYS = 3;
     final double previousLit, previousOff;
     final UsageReport.App leadingApp;
+    final StandbyReport standby;
 
     DailyReport(UsageReport day, List<Sample> samples) {
+        standby = new StandbyReport(day.range, samples);
         UsageReport previous = UsageReport.summary(day.range.previousWeek(), samples);
         int litDays = 0, offDays = 0;
         long litTime = 0, offTime = 0;

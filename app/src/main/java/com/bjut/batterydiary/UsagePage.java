@@ -117,14 +117,15 @@ final class UsagePage {
         ui.add(card, row, 10);
         if (report.recordingTime() > 0) {
             ui.add(body, ui.text("开录覆盖率 " + recordingCoverage(report) + "  ·  有效记录 " + time(t.covered), 14, ui.ink, true), 10);
-            ui.add(body, ui.note("时段记录覆盖率 " + coverage(report) + "  ·  开录时长 " + time(report.recordingTime())), 4);
+            String periodCoverage = report.range.weekly ? coverage(report, WeeklyReport.MIN_COVERAGE) : coverage(report);
+            ui.add(body, ui.note("时段记录覆盖率 " + periodCoverage + "  ·  开录时长 " + time(report.recordingTime())), 4);
             String cadence = report.delays == 0 && report.interruptions == 0 ? "间隔均小于 3 分钟"
                     : "延迟 " + report.delays + " 次  ·  中断 " + report.interruptions + " 次";
             TextView details = button("采样详情  ·  " + cadence + "  ›", 14, () -> samplingDetails(report));
             details.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             ui.add(body, details, 0);
             if (t.recovered > 0) ui.add(body, ui.note(recoveryNote(t)), 4);
-            if (period != DAY && Double.isFinite(t.litRate())) ui.add(body, ui.note("未接电亮屏掉电 " + rate(t.litRate())), 4);
+            if (period == MONTH && Double.isFinite(t.litRate())) ui.add(body, ui.note("未接电亮屏掉电 " + rate(t.litRate())), 4);
             if (t.charging > 0) ui.add(body, ui.note("接电亮屏 " + time(t.charging) + "，只计时长。"), 4);
         }
         if (period == DAY && report.lastSample > 0) {
@@ -179,9 +180,9 @@ final class UsagePage {
                 : SHORT.format(report.range.first);
         title.addView(ui.text(stamp, 13, ui.muted, false));
         ui.add(box, title, 0);
-        compareRow(box, "未接电", "当天", "前 7 天");
-        compareRow(box, "解锁亮屏", rate(t.litRate()), rate(daily.previousLit));
-        compareRow(box, "息屏", rate(t.offRate()), rate(daily.previousOff));
+        ui.compareRow(box, "未接电", "当天", "前 7 天");
+        ui.compareRow(box, "解锁亮屏", rate(t.litRate()), rate(daily.previousLit));
+        ui.compareRow(box, "息屏", rate(t.offRate()), rate(daily.previousOff));
         String change = difference("亮屏", t.litRate(), daily.previousLit);
         if (change == null) change = difference("息屏", t.offRate(), daily.previousOff);
         if (change != null) ui.add(box, ui.text(change, 14, ui.green, true), 12);
@@ -192,8 +193,8 @@ final class UsagePage {
                     + " 未接电且有采样，这段时间整机约掉电 " + pct(top.drop) + "。", 14, ui.ink, false), 10);
         }
         if (!Double.isFinite(t.litRate()) || !Double.isFinite(t.offRate())) {
-            String missing = !Double.isFinite(t.litRate()) ? "亮屏不足 10 分钟" : "";
-            if (!Double.isFinite(t.offRate())) missing += (missing.isEmpty() ? "" : "、") + "息屏不足 1 小时";
+            String missing = !Double.isFinite(t.litRate()) ? "亮屏不足 " + Totals.MIN_LIT_MINUTES + " 分钟" : "";
+            if (!Double.isFinite(t.offRate())) missing += (missing.isEmpty() ? "" : "、") + "息屏不足 " + Totals.MIN_OFF_HOURS + " 小时";
             ui.add(box, ui.note("未接电有效采样中，" + missing + "，不估算对应掉电率。"), 8);
         }
         ui.add(box, ui.note("前 7 天不含当天，按有效时长加权。每项至少需要 " + DailyReport.MIN_DAYS + " 天达标记录。"), 8);
@@ -204,11 +205,15 @@ final class UsagePage {
         return state + "时每小时比前 7 天" + (delta > 0 ? "多" : "少") + "掉 "
                 + decimal(Math.abs(delta), 1, " 个百分点。");
     }
-    void render(LinearLayout body, UsageReport report, DailyReport daily, boolean unavailable) {
+    void render(LinearLayout body, UsageReport report, DailyReport daily, WeeklyReport weekly, boolean unavailable) {
         dates(body, report.range);
         Totals t = report.total;
         hero(body, report);
         if (daily != null && t.covered > 0) dailyCard(body, report, daily);
+        if (daily != null) new ReportCards(ui).standby(body, daily.standby);
+        if (weekly != null && (weekly.sampledDays > 0 || weekly.previousDays > 0)) {
+            new ReportCards(ui).weekly(body, weekly, day -> select(day, DAY));
+        }
         boolean allowed = UsageCapture.allowed(app), recording = RecorderService.running();
         boolean showStart = !recording && report.range.last.equals(LocalDate.now());
         if (showStart || !allowed || unavailable || !t.hasData()) {
@@ -285,26 +290,15 @@ final class UsagePage {
                 return;
             }
             UsageReport week = comparison.week, month = comparison.month;
-            compareRow(box, "", "近 7 天", "近 30 天");
-            compareRow(box, "有记录天数", week.days.size()+" 天", month.days.size()+" 天");
-            compareRow(box, "开录覆盖率", recordingCoverage(week), recordingCoverage(month));
-            compareRow(box, "时段记录覆盖率", coverage(week), coverage(month));
-            compareRow(box, "亮屏掉电率", rate(week.total.litRate()), rate(month.total.litRate()));
-            compareRow(box, "息屏掉电率", rate(week.total.offRate()), rate(month.total.offRate()));
-            ui.add(box, ui.note("两个时段都包含今天。掉电率按未接电时的总掉电与对应时长计算，亮屏只算已解锁时段。亮屏不足 10 分钟、息屏不足 1 小时显示“—”。记录较少时请谨慎比较。"), 12);
+            ui.compareRow(box, "", "近 7 天", "近 30 天");
+            ui.compareRow(box, "有记录天数", week.days.size()+" 天", month.days.size()+" 天");
+            ui.compareRow(box, "开录覆盖率", recordingCoverage(week), recordingCoverage(month));
+            ui.compareRow(box, "时段记录覆盖率", coverage(week), coverage(month));
+            ui.compareRow(box, "亮屏掉电率", rate(week.total.litRate()), rate(month.total.litRate()));
+            ui.compareRow(box, "息屏掉电率", rate(week.total.offRate()), rate(month.total.offRate()));
+            ui.add(box, ui.note("两个时段都包含今天。掉电率按未接电时的总掉电与对应时长计算，亮屏只算已解锁时段。亮屏不足 "
+                    + Totals.MIN_LIT_MINUTES + " 分钟、息屏不足 " + Totals.MIN_OFF_HOURS + " 小时显示“—”。记录较少时请谨慎比较。"), 12);
         });
-    }
-    private void compareRow(LinearLayout box, String caption, String week, String month) {
-        LinearLayout row = ui.row();
-        ui.pad(row, 0, 10);
-        ui.weight(row, ui.text(caption, 14, ui.muted, false));
-        for (String value : new String[]{week, month}) {
-            TextView cell = ui.text(value, 14, caption.isEmpty() ? ui.green : ui.ink, true);
-            cell.setGravity(Gravity.END);
-            ui.weight(row, cell);
-        }
-        ui.add(box, row, 0);
-        ui.divider(box);
     }
     private void appRow(LinearLayout box, App item, UsageReport report) {
         LinearLayout row = ui.row();

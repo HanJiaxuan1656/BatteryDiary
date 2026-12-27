@@ -120,6 +120,18 @@ final class Ui {
         add(card, r, 0);
         return t;
     }
+    void compareRow(LinearLayout box, String caption, String first, String second) {
+        LinearLayout row = row();
+        pad(row, 0, 10);
+        weight(row, text(caption, 14, muted, false));
+        for (String value : new String[]{first, second}) {
+            TextView cell = text(value, 14, caption.isEmpty() ? green : ink, true);
+            cell.setGravity(Gravity.END);
+            weight(row, cell);
+        }
+        add(box, row, 0);
+        divider(box);
+    }
     TextView metric(LinearLayout row, String caption) {
         LinearLayout box = column();
         box.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -165,7 +177,10 @@ final class Ui {
         return ms / Analysis.MINUTE + " 分" + (seconds == 0 ? "钟" : " " + seconds + " 秒");
     }
     static String pct(double value) {
-        return value > 0 && value < .05 ? "<0.1%" : decimal(value, 1, "%");
+        return Double.isFinite(value) ? percentagePoints(value) + "%" : "—";
+    }
+    static String percentagePoints(double value) {
+        return value > 0 && value < .05 ? "<0.1" : decimal(value, 1, "");
     }
     static String coverage(UsageReport report) {
         return coveragePct(report.coverage());
@@ -175,6 +190,11 @@ final class Ui {
     }
     private static String coveragePct(double value) {
         return value < 100 && value >= 99.95 ? ">99.9%" : pct(value);
+    }
+    // 例如 79.98% 四舍五入后是 80.0%，不能让用户看到“80.0%，覆盖不足 80%”。
+    static String coverage(UsageReport report, int threshold) {
+        double value = report.coverage();
+        return value < threshold && value >= threshold - .05 ? "<" + threshold + "%" : coveragePct(value);
     }
     static String netChange(int drop) {
         return drop == 0 ? "电量净变化为零"

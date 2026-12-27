@@ -8,8 +8,8 @@ android {
         applicationId 'com.bjut.batterydiary'
         minSdk 26
         targetSdk 35
-        versionCode 10
-        versionName '0.6.1'
+        versionCode 11
+        versionName '0.7.0'
     }
     buildTypes {
         // A local-only APK for device trials without replacing a signed release or its data.

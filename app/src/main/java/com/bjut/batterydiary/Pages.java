@@ -153,7 +153,7 @@ final class Pages {
         String period = date(night.range.from, "HH:mm") + " – " + date(night.range.to, "HH:mm");
         LinearLayout nightTitle = ui.row();
         ui.weight(nightTitle, ui.text("昨夜待机  ·  " + period, 14, ui.ink, true));
-        nightTitle.addView(ui.text("时段覆盖 " + coverage(night), 12, ui.muted, false));
+        nightTitle.addView(ui.text("时段覆盖 " + coverage(night, StandbyReport.MIN_COVERAGE), 12, ui.muted, false));
         ui.add(card, nightTitle, 10);
         if (night.total.offBattery > 0) {
             ui.add(card, ui.note("未接电息屏 " + time(night.total.offBattery)
@@ -389,6 +389,14 @@ final class Pages {
         String progressLabel = ready ? "按最近 " + capacity.count + " 段达标记录估算"
                 : "容量样本 " + capacity.count + " / " + MIN_SESSIONS + " 段达标";
         ui.add(hero, ui.text(progressLabel, 12, WHITE, false), 8);
+        if (ready) {
+            TextView evidence = ui.text("估算依据 · " + confidenceLabel(capacity) + "  ›", 14, LIME, true);
+            ui.pad(evidence, 0, 8);
+            evidence.setMinimumHeight(ui.dp(44));
+            evidence.setGravity(Gravity.CENTER_VERTICAL);
+            ui.action(evidence, 0, 10, () -> capacityDetails(capacity));
+            ui.add(hero, evidence, 2);
+        }
         if (capacity.needsDesign) {
             TextView check = ui.text("填写设计容量，核对电荷单位  ›", 14, LIME, true);
             ui.pad(check, 0, 10);
@@ -418,7 +426,7 @@ final class Pages {
         ui.divider(info);
         ui.pair(info, "估算满充容量", decimal(capacity.mah, 0, " mAh"));
         ui.add(info, ui.note("每段充电至少 " + CHARGE_MINUTES + " 分钟、电量增加至少 " + CHARGE_GAIN
-                + " 个百分点，且首尾电荷读数有效。结束后按电荷增量与电量变化估算，取最近最多 10 段的中位数。"), 3);
+                + " 个百分点，且首尾电荷读数有效。结束后按电荷增量与电量变化估算，取最近最多 " + Capacity.WINDOW + " 段的中位数。"), 3);
         if (capacity.inferred) ui.add(info, ui.note("部分记录的电荷单位疑似为 mAh，已结合设计容量和多个电量点核对。估算仅供参考。"), 8);
         LinearLayout system = ui.card(body, 12);
         heading(system, "系统报告");
@@ -451,5 +459,34 @@ final class Pages {
             cycles.setText(battery == null || battery.cycles < 0 ? "未提供" : battery.cycles + " 次");
             type.setText(battery == null || battery.technology == null || battery.technology.isEmpty() ? "未提供" : battery.technology);
         };
+    }
+
+    private String confidenceLabel(Capacity capacity) {
+        switch (capacity.confidence) {
+            case CHECK_DESIGN: return "请核对设计容量";
+            case VARIABLE: return "样本波动较大";
+            case INFERRED: return "含推测单位";
+            case PRELIMINARY: return "初步估算";
+            case CONSISTENT: return "样本较稳定";
+            default: return "样本不足";
+        }
+    }
+
+    private void capacityDetails(Capacity capacity) {
+        String message = "最近 " + capacity.count + " 段达标充电记录\n单段估算范围："
+                + decimal(capacity.low, 0, "") + " – " + decimal(capacity.high, 0, " mAh")
+                + "\n中位数：" + decimal(capacity.mah, 0, " mAh")
+                + "\n相对差距：" + (capacity.spread > Capacity.MAX_SPREAD && capacity.spread < Capacity.MAX_SPREAD + .05
+                        ? ">" + Capacity.MAX_SPREAD + "%" : pct(capacity.spread))
+                + "（最大值与最小值之差 ÷ 中位数）";
+        if (capacity.inferredCount > 0) message += "\n\n其中 " + capacity.inferredCount
+                + " 段的电荷单位推测为 mAh，结果依赖所填设计容量。";
+        if (capacity.confidence == Capacity.Confidence.CHECK_DESIGN) {
+            message += "\n\n估算与设计容量差异较大，请核对手机官方规格和录入值。";
+        }
+        message += "\n\n至少有 " + Capacity.STABLE_COUNT + " 段达标记录，相对差距不超过 " + Capacity.MAX_SPREAD
+                + "%，且没有推测单位或设计容量异常提示时，标为“样本较稳定”。\n\n读数接近不代表测量准确，也不能据此判定电池故障。";
+        new AlertDialog.Builder(app).setTitle("估算依据 · " + confidenceLabel(capacity)).setMessage(message)
+                .setPositiveButton("关闭", null).show();
     }
 }

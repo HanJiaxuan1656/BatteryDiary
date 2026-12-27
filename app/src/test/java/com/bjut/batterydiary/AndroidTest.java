@@ -1087,6 +1087,10 @@ public class AndroidTest {
         ((android.widget.EditText)((ViewGroup)custom.getChildAt(0)).getChildAt(0)).setText("5000");
         edit.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
         shows("96.0%"); shows("单位推测为 mAh"); shows("按最近 3 段达标记录估算");
+        click("估算依据 · 含推测单位  ›");
+        AlertDialog check = ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(shadowOf(check).getMessage().toString().contains("其中 3 段的电荷单位推测为 mAh"));
+        check.dismiss();
         click("30% → 60%");
         AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
         assertNotNull(find(details.getWindow().getDecorView(),"系统电荷读数疑似以 mAh 返回"));
@@ -1121,6 +1125,14 @@ public class AndroidTest {
         RecorderService.prefs(app).edit().putInt(RecorderService.DESIGN_KEY, 5000).commit();
         screen.get().reload(true);
         shows("健康度趋势"); draw("health-history");
+        click("估算依据 · 样本较稳定  ›");
+        AlertDialog evidence = ShadowAlertDialog.getLatestAlertDialog();
+        String evidenceText = shadowOf(evidence).getMessage().toString();
+        assertTrue(evidenceText.contains("4710 – 4850 mAh"));
+        assertTrue(evidenceText.contains("中位数：4760 mAh"));
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100));
+        draw("capacity-evidence",evidence.getWindow().getDecorView());
+        evidence.dismiss();
         ViewGroup card = (ViewGroup) find(content(), "健康度趋势").getParent();
         HealthChart chart = (HealthChart) card.getChildAt(1);
         assertTrue(chart.getContentDescription().toString().contains("4760 mAh"));
@@ -1142,7 +1154,7 @@ public class AndroidTest {
     }
     private UsageReport report(UsageReport.Range r) throws Exception {
         AtomicReference<UsageReport> result = new AtomicReference<>();
-        journal.usage(r, (data, daily, unavailable) -> result.set(data));
+        journal.usage(r, (data, daily, weekly, unavailable) -> result.set(data));
         await(() -> result.get() != null);
         return result.get();
     }
@@ -1194,7 +1206,120 @@ public class AndroidTest {
         ((View)body.getParent()).scrollTo(0, body.getHeight());
         draw(filename+"-icons");
         click("按周"); shows("每日明细");
+        shows("每周用电报告"); shows("上周同期");
         assertNull(find(content(), "每日电池报告"));
+        assertNull(find(content(), "夜间待机",true));
+        draw(filename+"-weekly");
+        View week = (View)find(content(),"每周用电报告",true).getParent().getParent();
+        week.requestRectangleOnScreen(new android.graphics.Rect(0,0,week.getWidth(),week.getHeight()),true);
+        draw(filename+"-table");
+        click("对比依据  ›");
+        AlertDialog basis = ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(shadowOf(basis).getMessage().toString().contains("暂不比较"));
+        basis.dismiss();
+    }
+    @Test public void nightHistoryStillOpensWhenOnlyAnEarlierNightHasData() throws Exception {
+        usageAccess(false);
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("分析"); shows("按日");
+        assertNull(find(content(),"夜间待机",true));
+        long start = LocalDate.now().minusDays(1).atTime(2,0).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        for (int i=0; i<=4; i++) {
+            journal.add(new Sample(start+i*15*min,90,0,310,3900,0,0,i==0,Sample.OFF));
+        }
+        read();
+        screen.get().reload(true);
+        shows("当晚暂无记录");
+        assertNull(find(content(),"待机掉电率",true));
+        click("近 8 晚明细  ›");
+        AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+        View details = dialog.getWindow().getDecorView();
+        assertNotNull(find(details,"覆盖不足"));
+        assertNotNull(find(details,"无记录"));
+        assertNotNull(find(details,"0.0%/h")); // 有连续记录且电量没变，区别于当晚的无记录。
+        dialog.dismiss();
+    }
+    @Test public void weeklyReportOpensTheSelectedNightWithoutAppUsagePermission() throws Exception {
+        usageAccess(false);
+        LocalDate monday = LocalDate.now().with(java.time.DayOfWeek.MONDAY).minusWeeks(1);
+        SQLiteDatabase db = journal.getWritableDatabase();
+        // 两个完整自然周，最后一晚的待机额外掉电。每天的重开边界不能被当作掉电。
+        db.beginTransaction();
+        try {
+            for (int d = -7; d < 7; d++) {
+                long start = monday.plusDays(d).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+                int level = 95;
+                for (int i = 0; i < 96; i++) {
+                    boolean lit = i >= 32 && i < 40 + (d+7)%5;
+                    db.execSQL("INSERT INTO reading VALUES (?,?,?,?,?,?,?,?,?)", new Object[]{
+                            start + i*15*min,level,0,310,3900,0,0,i==0 ? 1 : 0,lit ? Sample.UNLOCKED : Sample.OFF});
+                    if (lit) level -= d < 0 ? 2 : 3;
+                    else if (i%8 == 0 || d==6 && i<28 && i%2==0) level--;
+                }
+            }
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("分析"); shows("按周"); click("按周");
+        await(() -> find(content(),"按周",true).isSelected());
+        click("‹"); shows("每周用电报告"); shows("亮屏每小时比上周多掉 4.0 个百分点");
+        shows("上周同期"); shows("7 天"); shows("周日");
+        assertNull(find(content(),"每日电池报告"));
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100));
+        View title = find(content(),"每周用电报告");
+        View box = (View)title.getParent().getParent();
+        box.requestRectangleOnScreen(new android.graphics.Rect(0,0,box.getWidth(),box.getHeight()),true);
+        draw("weekly-comparison");
+        click("对比依据  ›");
+        AlertDialog basis = ShadowAlertDialog.getLatestAlertDialog();
+        String explanation = shadowOf(basis).getMessage().toString();
+        assertTrue(explanation.contains("达标 7 对"));
+        assertTrue(explanation.contains("所选周 12.0%/h  ·  上周 8.0%/h"));
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100));
+        draw("weekly-basis",basis.getWindow().getDecorView());
+        basis.dismiss();
+        click("周日"); shows("夜间待机"); shows("待机掉电偏高"); shows("7 晚达标");
+        assertTrue(find(content(),"按日",true).isSelected());
+        assertNull(find(content(),"每周用电报告"));
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100));
+        View night = (View)find(content(),"夜间待机",true).getParent().getParent();
+        night.requestRectangleOnScreen(new android.graphics.Rect(0,0,night.getWidth(),night.getHeight()),true);
+        draw("standby-elevated");
+        click("近 8 晚明细  ›");
+        AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+        View details = dialog.getWindow().getDecorView();
+        assertNotNull(find(details,"所选夜晚"));
+        assertNotNull(find(details,"纳入对照"));
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100));
+        draw("standby-history",details);
+        dialog.dismiss();
+        click("按月"); shows("每日明细");
+        assertNull(find(content(),"夜间待机",true));
+        assertNull(find(content(),"每周用电报告"));
+    }
+    @Test public void weeklyBarsSeparateZeroMissingAndFutureDays() {
+        LocalDate monday = LocalDate.of(2026,12,28);
+        ZoneId zone = ZoneId.systemDefault();
+        long start = monday.atStartOfDay(zone).toInstant().toEpochMilli();
+        UsageReport.Range week = new UsageReport.Range(null,UsageReport.WEEK,start+36*Analysis.HOUR,zone);
+        List<Sample> rows = java.util.Arrays.asList(
+                new Sample(start,82,0,310,3900,0,0,true,Sample.OFF),
+                new Sample(start+min,82,0,310,3900,0,0,false,Sample.OFF));
+        WeeklyReport report = new WeeklyReport(UsageReport.summary(week,rows),rows);
+        Ui ui = new Ui(app);
+        LinearLayout card = ui.column();
+        AtomicReference<LocalDate> selected = new AtomicReference<>();
+        new ReportCards(ui).weekly(card,report,selected::set);
+        View mondayBar = (View)find(card,"周一",true).getParent();
+        View tuesdayBar = (View)find(card,"周二",true).getParent();
+        View wednesdayBar = (View)find(card,"周三",true).getParent();
+        assertNotNull(find(mondayBar,"0.0",true));
+        assertNotNull(find(tuesdayBar,"—",true));
+        assertTrue(tuesdayBar.performClick());
+        assertEquals(monday.plusDays(1),selected.get());
+        assertFalse(wednesdayBar.isClickable());
+        assertNull(find(wednesdayBar,"—",true));
+        assertEquals("<0.1",Ui.percentagePoints(.01));
     }
     @Test public void dailyReportAndAppIconFallback() throws Exception {
         dailyScreen("daily");
@@ -1533,7 +1658,7 @@ public class AndroidTest {
         AtomicReference<UsageReport> saved = new AtomicReference<>();
         UsageReport.Range day = new UsageReport.Range(LocalDate.now().minusDays(1), UsageReport.DAY,
                 System.currentTimeMillis(), ZoneId.systemDefault());
-        journal.usage(day, (data, daily, unavailable) -> saved.set(data));
+        journal.usage(day, (data, daily, weekly, unavailable) -> saved.set(data));
         await(() -> saved.get() != null);
         UsageReport r = saved.get();
         assertEquals(110*min, r.total.unlocked);

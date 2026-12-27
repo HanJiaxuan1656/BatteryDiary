@@ -212,14 +212,14 @@ public final class MainActivity extends Activity {
         }
         if (page == USAGE) {
             pages = null;
-            journal.usage(usage.range(), (report, daily, unavailable) -> {
+            journal.usage(usage.range(), (report, daily, weekly, unavailable) -> {
                 if (key != request) return;
                 body.removeAllViews();
                 if (report == null || journal.error) {
                     ui.add(body, ui.note("无法读取用电记录，请检查剩余存储空间。"), 8);
                     if (report == null) return;
                 }
-                usage.render(body, report, daily, unavailable);
+                usage.render(body, report, daily, weekly, unavailable);
             });
             return;
         }

@@ -3,6 +3,7 @@ package com.bjut.batterydiary;
 import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
@@ -18,13 +19,16 @@ final class UsageReport {
     static final int DAY = 0, WEEK = 1, MONTH = 2;
     static final int MERGE_MINUTES = 2;
     static final class Range {
+        static final LocalTime NIGHT_START = LocalTime.of(23, 0), NIGHT_END = LocalTime.of(7, 0);
         final ZoneId zone;
         final LocalDate first, last;
-        final boolean clipped, daily;
+        final boolean clipped, daily, weekly;
+        private final boolean previousWeekAvailable;
         final long from, to;
         Range(LocalDate selected, int period, long now, ZoneId zone) {
             this.zone = zone;
             daily = period == DAY;
+            weekly = period == WEEK;
             LocalDate today = day(now), oldest = today.minusDays(29);
             if (selected == null || selected.isAfter(today)) selected = today;
             if (selected.isBefore(oldest)) selected = oldest;
@@ -37,6 +41,7 @@ final class UsageReport {
                 end = selected.with(TemporalAdjusters.lastDayOfMonth());
             }
             clipped = start.isBefore(oldest);
+            previousWeekAvailable = weekly && !start.minusWeeks(1).isBefore(oldest);
             first = clipped ? oldest : start;
             last = end.isAfter(today) ? today : end;
             from = midnight(first);
@@ -49,7 +54,7 @@ final class UsageReport {
             first = day(from);
             last = day(Math.max(from, to-1));
             clipped = false;
-            daily = false;
+            daily = weekly = previousWeekAvailable = false;
         }
         // Derive both windows from one snapshot so midnight or a DST shift cannot skew them.
         Range recentDays(int count) {
@@ -58,10 +63,21 @@ final class UsageReport {
         Range previousWeek() {
             return new Range(midnight(first.minusDays(7)), from, zone);
         }
-        Range lastNight() {
-            long start = last.minusDays(1).atTime(23, 0).atZone(zone).toInstant().toEpochMilli();
-            long end = last.atTime(7, 0).atZone(zone).toInstant().toEpochMilli();
-            return new Range(start, Math.min(to, end), zone);
+        // 不能减固定的 168 小时：跨夏令时时上周的同一钟点可能相差 167 或 169 小时。
+        // 正在进行的一周只和上周相同星期、相同时刻之前的记录比，不补齐未来几天。
+        Range weekBeforeSelection() {
+            if (!previousWeekAvailable) return null;
+            long end = Instant.ofEpochMilli(to).atZone(zone).minusWeeks(1).toInstant().toEpochMilli();
+            return new Range(midnight(first.minusWeeks(1)), end, zone);
+        }
+        Range lastNight() { return night(0); }
+        long nightEnd(int daysAgo) {
+            return last.minusDays(daysAgo).atTime(NIGHT_END).atZone(zone).toInstant().toEpochMilli();
+        }
+        Range night(int daysAgo) {
+            LocalDate morning = last.minusDays(daysAgo);
+            long start = morning.minusDays(1).atTime(NIGHT_START).atZone(zone).toInstant().toEpochMilli();
+            return new Range(start, Math.min(to, nightEnd(daysAgo)), zone);
         }
         LocalDate day(long time) { return Instant.ofEpochMilli(time).atZone(zone).toLocalDate(); }
         long midnight(LocalDate date) { return date.atStartOfDay(zone).toInstant().toEpochMilli(); }
@@ -77,6 +93,7 @@ final class UsageReport {
         }
     }
     static class Totals {
+        static final int MIN_LIT_MINUTES = 10, MIN_OFF_HOURS = 1;
         long covered, unlocked, charging, discharging, offBattery, recovered;
         boolean hasData() { return covered > 0 || recovered > 0; }
         void recover(long ms) {
@@ -98,10 +115,10 @@ final class UsageReport {
             } else lockedDrop += loss;
         }
         double litRate() {
-            return discharging >= 10 * Analysis.MINUTE ? litDrop * Analysis.HOUR / discharging : Double.NaN;
+            return discharging >= MIN_LIT_MINUTES * Analysis.MINUTE ? litDrop * Analysis.HOUR / discharging : Double.NaN;
         }
         double offRate() {
-            return offBattery >= Analysis.HOUR ? offDrop * Analysis.HOUR / offBattery : Double.NaN;
+            return offBattery >= MIN_OFF_HOURS * Analysis.HOUR ? offDrop * Analysis.HOUR / offBattery : Double.NaN;
         }
     }
     static class Part {
@@ -181,6 +198,16 @@ final class UsageReport {
         return new UsageReport(range, samples, Collections.emptyList());
     }
 
+    // 多晚对照来自同一批采样，只分摊一次掉电。各窗口仍走原来的跨界裁剪和缺口判定。
+    static UsageReport[] summaries(Range[] ranges, List<Sample> samples) {
+        double[] rates = lossRates(samples);
+        UsageReport[] result = new UsageReport[ranges.length];
+        for (int i = 0; i < ranges.length; i++) {
+            result[i] = new UsageReport(ranges[i], samples, Collections.emptyList(), rates);
+        }
+        return result;
+    }
+
     /** Android typically quantizes battery level to integers. Spread a drop over the
      * preceding plateau, not just the sample where the meter finally changed.
      * Never cross a power, screen or recording boundary, or look back beyond MAX_GAP. */
@@ -203,12 +230,15 @@ final class UsageReport {
 
     /** Both streams are ordered. Split each sample interval at midnight and foreground transitions. */
     UsageReport(Range range, List<Sample> samples, List<Span> spans) {
+        this(range, samples, spans, lossRates(samples));
+    }
+
+    private UsageReport(Range range, List<Sample> samples, List<Span> spans, double[] rates) {
         this.range = range;
         for (int i = samples.size() - 1; i >= 0; i--) {
             long time = samples.get(i).time;
             if (time >= range.from && time <= range.to) { lastSample = time; break; }
         }
-        double[] rates = lossRates(samples);
         Map<String, App> byPackage = new LinkedHashMap<>();
         // Independent cursors prevent a normal span crossing a gap from hiding a recovered one.
         int measuredCursor = 0, recoveredCursor = 0;
