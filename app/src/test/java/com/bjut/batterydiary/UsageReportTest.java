@@ -332,14 +332,30 @@ public class UsageReportTest {
         assertEquals(1, r.total.offDrop, .0001);
         assertEquals(0, r.apps.get(2).drop, .0001);
     }
-    @Test public void oneMinuteIsIncludedInDisplayGroupingButNotInUsageTime() {
-        UsageReport r = report(Arrays.asList(on(NINE, 80), on(NINE+6*MINUTE, 79)),
-                new Span(NINE, NINE+MINUTE, "game"), new Span(NINE+2*MINUTE, NINE+3*MINUTE, "game"),
-                new Span(NINE+4*MINUTE+1, NINE+5*MINUTE, "game"));
+    @Test public void twoMinuteBreakMergesButOneExtraMillisecondStartsANewGroup() {
+        UsageReport r = report(Arrays.asList(on(NINE, 80), on(NINE+7*MINUTE, 73)),
+                new Span(NINE, NINE+MINUTE, "game"), new Span(NINE+MINUTE, NINE+3*MINUTE, "chat"),
+                new Span(NINE+3*MINUTE, NINE+4*MINUTE, "game"),
+                new Span(NINE+6*MINUTE+1, NINE+7*MINUTE, "game"));
         App game = r.apps.get(0);
         assertEquals(2, game.groups.size());
         assertEquals(2, game.groups.get(0).parts.size());
+        assertEquals(2*MINUTE, game.groups.get(0).used);
+        assertEquals(2, game.groups.get(0).drop, .0001);
+        assertEquals(2*MINUTE, r.apps.get(1).used);
+        assertEquals(2, r.apps.get(1).drop, .0001);
         assertEquals(3*MINUTE-1, game.used);
-        assertEquals(.5, game.drop, .0001);
+        assertEquals(3 - 1d/MINUTE, game.drop, .000001);
+    }
+    @Test public void repeatedShortSwitchesDoNotMergeAcrossARecordingRestart() {
+        UsageReport r = report(Arrays.asList(on(NINE,80),on(NINE+6*MINUTE,78),
+                s(NINE+7*MINUTE,77,Sample.UNLOCKED,0,true),on(NINE+8*MINUTE,76)),
+                new Span(NINE, NINE+MINUTE, "video"), new Span(NINE+150000, NINE+210000, "video"),
+                new Span(NINE+5*MINUTE,NINE+8*MINUTE,"video"));
+        App video = r.apps.get(0);
+        assertEquals(2,video.groups.size());
+        assertEquals(3,video.groups.get(0).parts.size());
+        assertEquals(4*MINUTE,video.used);
+        assertEquals(2,video.drop,.0001);
     }
 }

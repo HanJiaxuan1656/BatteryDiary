@@ -199,19 +199,19 @@ final class Pages {
         ui.add(card, ui.note(date(cycle.start.time, "M/d HH:mm") + " 拔线 " + cycle.start.level + "%  ·  截至 "
                 + date(cycle.end.time, "M/d HH:mm")), 5);
         LinearLayout metrics = ui.row();
-        ui.metric(metrics, "未接电时长").setText(time(cycle.onBattery));
+        ui.metric(metrics, "放电时长").setText(time(cycle.onBattery));
         ui.metric(metrics, "解锁亮屏").setText(cycle.unknownScreen > 0 ? "—" : time(cycle.unlocked));
         ui.metric(metrics, "累计掉电").setText(cycle.onBattery > 0 ? pct(cycle.drop) : "—");
         ui.add(card, metrics, 10);
         if (cycle.plugged > 0) {
-            ui.add(card, ui.note("仅统计未接电时段，期间接电 " + time(cycle.plugged) + "，补电不抵扣掉电。"), 8);
+            ui.add(card, ui.note("仅统计放电时段。期间充电 " + time(cycle.plugged) + "，补电不抵扣掉电。"), 8);
         }
         if (cycle.missing > 0) ui.add(card, ui.note("停录或采样中断 " + time(cycle.missing) + "，仅统计有记录的时段。"), 6);
         if (cycle.unknownScreen > 0) ui.add(card, ui.note("部分记录缺少屏幕状态，无法统计亮屏时长。"), 6);
     }
 
     void diary() {
-        ui.add(body, ui.segment(new String[]{"全部", "接电", "放电"}, app.filter,
+        ui.add(body, ui.segment(new String[]{"全部", "充电", "放电"}, app.filter,
                 i -> { app.filter = i; app.limit = 30; app.reload(true); }), 0);
         if (app.filter != 1) cycleSummary();
         List<Session> history = sessions(rows, running, now);
@@ -247,7 +247,7 @@ final class Pages {
             tile.addView(icon, ui.dp(42), ui.dp(42));
             LinearLayout label = ui.column();
             ui.pad(label, 12, 0);
-            String mode = plugged ? "接电" : "放电";
+            String mode = plugged ? "充电" : "放电";
             ui.add(label, ui.text(mode + "  " + s.first.level + "% → " + s.last.level + "%", 16, ui.ink, true), 0);
             String end = s.running ? "现在" : date(s.last.time, day.equals(date(s.last.time, "M 月 d 日   E")) ? "HH:mm" : "M/d HH:mm");
             ui.add(label, ui.note(date(s.first.time,"HH:mm") + " – " + end + "   ·   " + duration(s.duration())), 5);
@@ -257,8 +257,8 @@ final class Pages {
             ui.add(body, tile, 10);
         }
         if (count == 0) empty(ui.card(body, 14), "暂无符合条件的日记",
-                running ? "接电和放电会分别记录。" : "开启连续记录后，电源状态变化会自动分段。");
-        ui.add(body, ui.note("只显示最近 30 天的观测片段。时间以首末采样为准，记录中断时会另起一段。"), 16);
+                running ? "充电和放电会分别记录。" : "开启连续记录后，电源状态变化会自动分段。");
+        ui.add(body, ui.note("近 30 天的记录按插拔电源分段。充电时长包含暂停和充满后未拔线的时间。采样中断时另起一段。"), 16);
     }
 
     private void details(Session s) {
@@ -274,7 +274,13 @@ final class Pages {
             ui.pair(box, "起始电源", Battery.sourceName(s.first.source));
             double average = ChargeAnalysis.average(s);
             if (Double.isFinite(average)) ui.pair(box, "平均净增速", Metric.SPEED.format(average));
-            if (Double.isFinite(s.fullCapacity())) ui.pair(box, "本段估算满充容量", decimal(s.fullCapacity(), 0, " mAh"));
+            ChargeRecord charge = new ChargeRecord(s, app.design());
+            if (Double.isFinite(charge.mah)) ui.pair(box, "本段估算满充容量", decimal(charge.mah, 0, " mAh"));
+            if (charge.status == ChargeRecord.Status.INFERRED_MAH) {
+                ui.add(box, ui.note("系统电荷读数疑似以 mAh 返回。本段按 mAh 估算，原始读数未修改。"), 4);
+            } else if (!Double.isFinite(charge.mah)) {
+                ui.add(box, ui.note(chargeNote(charge)), 4);
+            }
         } else {
             ui.pair(box, "每小时平均耗电", decimal(s.dischargeRate(), 1, "%"));
         }
@@ -285,7 +291,7 @@ final class Pages {
                 if (speed.count > 0) {
                     ui.add(box, ui.text("充电速度", 16, ui.ink, true), 14);
                     chart(box, speed, 164);
-                    ui.add(box, ui.note("按同一电源近 3–5 分钟的电量变化计算。负值表示接电时仍在掉电。拖动曲线查看各时刻的净增速。"), 6);
+                    ui.add(box, ui.note("按同一电源近 3–5 分钟的电量变化计算。负值表示连着电源仍在掉电。拖动曲线查看各时刻的净增速。"), 6);
                 } else ui.add(box, ui.note("同一电源下需有相隔 3–5 分钟的采样，才能显示充电速度。"), 10);
             }
         } else ui.add(box, ui.note("本段只有一次采样，暂时无法绘制曲线。"), 8);
@@ -296,13 +302,72 @@ final class Pages {
         }
         ui.pair(box, "最高温度", decimal(peakTemp, 1, "°C"));
         ui.pair(box, "峰值净功率", decimal(peakPower, 2, " W"));
-        new AlertDialog.Builder(app).setTitle(s.first.plugged() ? "接电详情" : "放电详情")
+        new AlertDialog.Builder(app).setTitle(s.first.plugged() ? "充电详情" : "放电详情")
                 .setView(scroll).setPositiveButton("关闭", null).show();
     }
 
+    private String chargeNote(ChargeRecord charge) {
+        switch (charge.status) {
+            case ACTIVE: return "记录中，结束后再评估容量";
+            case TOO_SHORT: return "未计入容量估算：不足 " + CHARGE_MINUTES + " 分钟";
+            case LOW_GAIN: return "未计入容量估算：电量增加不足 " + CHARGE_GAIN + " 个百分点";
+            case NO_COUNTER: return "未计入容量估算：缺少首尾电荷读数";
+            case FLAT_COUNTER: return "未计入容量估算：电荷读数未上升";
+            case OUTLIER: return "未计入容量估算：电荷读数异常";
+            case NEED_DESIGN: return "待核对：请在健康页填写设计容量";
+            case DESIGN_MISMATCH: return "未计入：电荷读数与设计容量不符";
+            case INFERRED_MAH: return "达标 · 约 " + decimal(charge.mah, 0, " mAh") + "（单位推测为 mAh）";
+            case STANDARD: return "达标 · 估算满充容量 " + decimal(charge.mah, 0, " mAh");
+            default: throw new AssertionError(charge.status);
+        }
+    }
+
+    private void recentCharges(List<ChargeRecord> charges) {
+        LinearLayout card = ui.card(body, 12);
+        LinearLayout header = ui.row();
+        ui.weight(header, ui.text("充电记录", 17, ui.ink, true));
+        if (!charges.isEmpty()) {
+            header.addView(ui.text("全部 " + charges.size() + " 段  ›", 14, ui.green, true));
+            ui.action(header, 0, 12, () -> {
+                app.filter = 1;
+                app.limit = 30;
+                app.navigate(2);
+            });
+        }
+        ui.add(card, header, 0);
+        if (charges.isEmpty()) {
+            ui.add(card, ui.note(running ? "近 30 天暂无充电记录，连接电源后会自动记录。"
+                    : "在概览开启连续记录后，充电过程会显示在这里。"), 8);
+            return;
+        }
+        // 首屏只创建最近三行；完整列表沿用日记的充电筛选、分页和详情。
+        for (int i = 0; i < Math.min(3, charges.size()); i++) {
+            ChargeRecord charge = charges.get(i);
+            Session s = charge.session;
+            if (i > 0) ui.divider(card);
+            LinearLayout row = ui.row();
+            ui.pad(row, 0, 12);
+            LinearLayout copy = ui.column();
+            LinearLayout title = ui.row();
+            ui.weight(title, ui.text(s.first.level + "% → " + s.last.level + "%", 16, ui.ink, true));
+            title.addView(ui.text(s.samples.size() == 1 ? "1 次采样" : time(s.duration()), 14, ui.ink, false));
+            ui.add(copy, title, 0);
+            boolean sameDay = date(s.first.time, "M/d").equals(date(s.last.time, "M/d"));
+            String end = date(s.last.time, sameDay ? "HH:mm" : "M/d HH:mm");
+            ui.add(copy, ui.note(date(s.first.time, "M/d HH:mm") + " – " + end), 4);
+            TextView note = ui.note(chargeNote(charge));
+            if (Double.isFinite(charge.mah) || s.running) note.setTextColor(ui.green);
+            ui.add(copy, note, 4);
+            ui.weight(row, copy);
+            row.addView(ui.text("   ›", 18, ui.muted, false));
+            ui.action(row, 0, 12, () -> details(s));
+            ui.add(card, row, 0);
+        }
+    }
+
     void health() {
-        Capacity capacity = new Capacity(sessions(rows, running, now));
         int design = app.design();
+        Capacity capacity = new Capacity(sessions(rows, running, now), design);
         LinearLayout hero = ui.card(body, 0);
         hero.setBackground(ui.shape(PINE, 24));
         ui.add(hero, ui.text("容量健康度估算", 15, LIME, true), 0);
@@ -321,9 +386,15 @@ final class Pages {
             progress.addView(piece, p);
         }
         ui.add(hero, progress, 18);
-        String progressLabel = ready ? "以最近 " + capacity.count + " 段有效充电记录估算"
-                : "已采集 " + capacity.count + " 段有效记录 · 至少需要 3 段";
+        String progressLabel = ready ? "按最近 " + capacity.count + " 段达标记录估算"
+                : "容量样本 " + capacity.count + " / " + MIN_SESSIONS + " 段达标";
         ui.add(hero, ui.text(progressLabel, 12, WHITE, false), 8);
+        if (capacity.needsDesign) {
+            TextView check = ui.text("填写设计容量，核对电荷单位  ›", 14, LIME, true);
+            ui.pad(check, 0, 10);
+            ui.action(check, 0, 10, app::askDesign);
+            ui.add(hero, check, 4);
+        }
         if (ready) {
             LinearLayout history = ui.card(body, 12);
             heading(history, design > 0 ? "健康度趋势" : "满充容量趋势");
@@ -335,6 +406,7 @@ final class Pages {
                         + (design > 0 ? "按当前设计容量换算。" : "填写设计容量后可查看健康度。")), 8);
             }
         }
+        recentCharges(capacity.charges);
         LinearLayout info = ui.card(body, 12);
         heading(info, "电池容量");
         LinearLayout edit = ui.row();
@@ -345,7 +417,9 @@ final class Pages {
         ui.add(info, edit, 3);
         ui.divider(info);
         ui.pair(info, "估算满充容量", decimal(capacity.mah, 0, " mAh"));
-        ui.add(info, ui.note("每段接电至少 5 分钟、电量增加至少 20 个百分点，且首尾电荷读数有效。结束后按电荷增量与电量变化估算，取最近最多 10 段的中位数。"), 3);
+        ui.add(info, ui.note("每段充电至少 " + CHARGE_MINUTES + " 分钟、电量增加至少 " + CHARGE_GAIN
+                + " 个百分点，且首尾电荷读数有效。结束后按电荷增量与电量变化估算，取最近最多 10 段的中位数。"), 3);
+        if (capacity.inferred) ui.add(info, ui.note("部分记录的电荷单位疑似为 mAh，已结合设计容量和多个电量点核对。估算仅供参考。"), 8);
         LinearLayout system = ui.card(body, 12);
         heading(system, "系统报告");
         TextView state = ui.pair(system, "电池状态", "");
@@ -359,12 +433,18 @@ final class Pages {
             if (ready) {
                 healthLabel = design == 0 ? "待填写设计容量" : decimal(capacity.percent(design), 1, "%");
                 hint = design == 0 ? "填写后即可计算容量比例。" : "估算满充容量 ÷ 设计容量。读数可能超过 100%，仅作趋势参考。";
+            } else if (capacity.needsDesign) {
+                healthLabel = "待核对电荷单位";
+                hint = "充电记录已保存。系统返回的电荷数值偏小，需先核对单位。";
             } else if (battery != null && battery.value.microampHours == Sample.NA) {
                 healthLabel = "缺少电荷读数";
-                hint = "手机当前未提供剩余电荷，无法估算容量。仍可查看下方系统报告。";
+                hint = "手机当前未提供剩余电荷，仍可记录充电时间和电量变化。";
+            } else if (!capacity.charges.isEmpty()) {
+                healthLabel = "已记录 " + capacity.charges.size() + " 段充电";
+                hint = "近 30 天的充电记录均可查看。只有达标的片段才用于估算容量。";
             } else {
                 healthLabel = running ? "正在积累样本" : "等待连续记录";
-                hint = running ? "正常使用和充电即可，无需刻意耗尽电池。" : "在概览开启记录，充电结束后再来查看进度。";
+                hint = running ? "正常使用和充电即可，无需刻意耗尽电池。" : "在概览开启连续记录，充电时即可查看进度。";
             }
             health.setText(healthLabel); help.setText(hint);
             state.setText(battery == null ? "未提供" : battery.healthName());

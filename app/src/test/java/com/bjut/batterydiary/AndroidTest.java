@@ -197,10 +197,13 @@ public class AndroidTest {
         screen = Robolectric.buildActivity(MainActivity.class).setup();
         click("日记"); shows("上次充满后"); shows("3.0%"); shows("11 分钟");
         draw("cycle-summary");
-        click("接电"); await(() -> find(content(), "上次充满后") == null);
-        click("接电  70% → 100%");
+        assertNull(find(content(), "接电", true));
+        assertNull(find(content(), "接电  "));
+        click("充电"); await(() -> find(content(), "上次充满后") == null);
+        click("充电  70% → 100%");
         AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
         View dialog = details.getWindow().getDecorView();
+        assertNotNull(find(dialog, "充电详情", true));
         assertNotNull(find(dialog, "1.50%/分"));
         View title = find(dialog, "充电速度", true);
         assertNotNull(title);
@@ -229,7 +232,7 @@ public class AndroidTest {
         shows("停录或采样中断 30 分钟");
         assertNull(find(content(),"上次充满后"));
         draw("cycle-compact");
-        click("接电  70% → 80%");
+        click("充电  70% → 80%");
         AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
         View dialog = details.getWindow().getDecorView();
         assertNotNull(find(dialog,"1.25%/分"));
@@ -1032,8 +1035,75 @@ public class AndroidTest {
         shows("74%"); draw("recorded");
         click("趋势"); shows("有效采样"); click("6 小时"); await(() -> find(content(), "6 小时").isSelected()); shows("301"); draw("chart");
         click("日记"); shows("放电  88%"); draw("diary");
-        click("接电"); await(() -> find(content(), "放电  88%") == null);
+        click("充电"); await(() -> find(content(), "放电  88%") == null);
         click("健康"); shows("96.0%"); shows("4800 mAh"); shows("已得到首个估算值"); draw("capacity");
+    }
+
+    @Test public void healthShowsChargingHistoryEvenWhenNoCapacitySamplesQualify() throws Exception {
+        long start = yesterday().from + 9*Analysis.HOUR;
+        for (int i = 0; i < 4; i++) {
+            long t = start + i*Analysis.HOUR;
+            int level = 20 + 10*i, gain = i == 3 ? 15 : 25;
+            journal.add(new Sample(t,level,1,310,3900,0,Sample.NA,true,Sample.OFF));
+            journal.add(new Sample(t+4*min,level+10,1,310,3900,0,Sample.NA,false,Sample.OFF));
+            if (i != 1) journal.add(new Sample(t+8*min,level+gain,1,310,3900,0,Sample.NA,false,Sample.OFF));
+            journal.add(videoSample(t+9*min,level+gain,false));
+        }
+        assertEquals(15,read().size());
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("健康"); shows("已记录 4 段充电"); shows("容量样本 0 / 3");
+        shows("电量增加不足 20 个百分点"); shows("缺少首尾电荷读数"); shows("不足 5 分钟");
+        assertNull(find(content(),"20% → 45%"));
+        draw("health-charges");
+        click("50% → 65%");
+        AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
+        View dialog = details.getWindow().getDecorView();
+        assertNotNull(find(dialog,"充电详情",true));
+        assertNotNull(find(dialog,"充电速度",true));
+        assertNotNull(find(dialog,"电量增加不足 20 个百分点"));
+        details.dismiss();
+        click("全部 4 段  ›"); shows("充电  20% → 45%");
+        assertTrue(find(content(),"充电",true).isSelected());
+        assertNull(find(content(),"放电  "));
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-night-xhdpi")
+    public void healthRechecksSuspectedMilliampHistoryWhenDesignIsSet() throws Exception {
+        long start = yesterday().from + 9*Analysis.HOUR;
+        for (int i = 0; i < 3; i++) {
+            long t = start + i*Analysis.HOUR;
+            for (int j = 0; j <= 10; j++) {
+                int level = 30 + j*3;
+                journal.add(new Sample(t+j*min,level,1,310,3900,0,level*48,j==0,Sample.OFF));
+            }
+        }
+        assertEquals(33,read().size());
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("健康"); shows("待核对电荷单位"); shows("全部 3 段");
+        draw("health-check-units");
+        click("填写设计容量，核对电荷单位  ›");
+        AlertDialog edit = ShadowAlertDialog.getLatestAlertDialog();
+        ViewGroup custom = edit.findViewById(android.R.id.custom);
+        ((android.widget.EditText)((ViewGroup)custom.getChildAt(0)).getChildAt(0)).setText("5000");
+        edit.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        shows("96.0%"); shows("单位推测为 mAh"); shows("按最近 3 段达标记录估算");
+        click("30% → 60%");
+        AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
+        assertNotNull(find(details.getWindow().getDecorView(),"系统电荷读数疑似以 mAh 返回"));
+        details.dismiss();
+        assertEquals(1440,read().get(0).microampHours);
+    }
+
+    @Test public void activeChargeAppearsImmediatelyWithoutACompleteSamplePair() throws Exception {
+        app.sendStickyBroadcast(reading(42, BATTERY_PLUGGED_AC));
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(),0,1);
+            assertTrue(read().get(0).plugged());
+            screen = Robolectric.buildActivity(MainActivity.class).setup();
+            click("健康"); shows("42% → 42%"); shows("记录中，结束后再评估容量");
+            shows("容量样本 0 / 3");
+        } finally { service.onDestroy(); }
     }
 
     @Test public void healthChartReadsHistoricalPointsWithAndWithoutDesign() throws Exception {
@@ -1452,7 +1522,7 @@ public class AndroidTest {
         shadowOf(manager).addEvent("example.game", start, resume);
         shadowOf(manager).addEvent("example.chat", start+15*min, resume);
         shadowOf(manager).addEvent("example.game", start+15*min+1, pause);
-        shadowOf(manager).addEvent("example.game", start+15*min+30000, resume);
+        shadowOf(manager).addEvent("example.game", start+17*min, resume);
         shadowOf(manager).addEvent("example.chat", start+90*min, resume);
         for (int n = 0; n <= 110; n++) {
             journal.add(new Sample(start+n*min, 95-n/4, 0, 310,3900,-2000000,3500000,n==0,Sample.UNLOCKED));
@@ -1469,23 +1539,27 @@ public class AndroidTest {
         assertEquals(110*min, r.total.unlocked);
         assertEquals(110*min, r.identified);
         assertEquals(2, r.apps.size());
-        assertEquals(90*min-30000, r.apps.get(0).used);
+        assertEquals(88*min, r.apps.get(0).used);
+        assertEquals(1, r.apps.get(0).groups.size());
         assertEquals(2, r.apps.get(0).groups.get(0).parts.size());
         assertEquals(27, r.attributed, .001);
         screen = Robolectric.buildActivity(MainActivity.class).setup();
         click("分析"); shows("按日");
         click("‹"); shows("王者荣耀"); shows("微信");
-        shows("前台期间掉电排行"); shows("约 22.4%"); shows("占总掉电 82.9%");
+        shows("前台期间掉电排行"); shows("约 22.0%"); shows("占总掉电 81.5%");
         shows("记录覆盖率 " + Ui.coverage(r)); draw("usage");
         click("王者荣耀");
         AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
         assertTrue(dialog.isShowing());
         View details = dialog.getWindow().getDecorView();
         View merged = find(details, "09:00 – 10:30");
+        assertNotNull(find(details, "切出不超过 2 分钟"));
         assertNotNull(merged);
+        assertFalse(((TextView)merged).getText().toString().contains("2 段"));
+        assertNull(find(details, "09:17:00"));
         assertTrue(((View) merged.getParent()).performClick());
-        assertNotNull(find(details, "09:15:30"));
-        assertNotNull(find(details, "1 小时 29 分 30 秒"));
+        assertNotNull(find(details, "09:17:00"));
+        assertNotNull(find(details, "1 小时 28 分"));
         shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100));
         draw("usage-detail", details);
         dialog.dismiss();

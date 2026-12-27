@@ -16,6 +16,7 @@ import java.util.Map;
 /** Half-open local calendar ranges. Loss is measured in percentage points of a full battery. */
 final class UsageReport {
     static final int DAY = 0, WEEK = 1, MONTH = 2;
+    static final int MERGE_MINUTES = 2;
     static final class Range {
         final ZoneId zone;
         final LocalDate first, last;
@@ -131,7 +132,8 @@ final class UsageReport {
         long measuredDischarge() { return used - plugged - recovered; }
         void add(long from, long to, boolean charging, double loss, long midnight, long session, boolean timeOnly) {
             Group g = groups.isEmpty() ? null : groups.get(groups.size() - 1);
-            if (g == null || g.start < midnight || g.start < session || from - g.end > Analysis.MINUTE
+            // 同一应用短暂切出只合并展示。时长和掉电仍逐段累加，不能算上中间的其他应用。
+            if (g == null || g.start < midnight || g.start < session || from - g.end > MERGE_MINUTES * Analysis.MINUTE
                     || (g.recovered > 0) != timeOnly) {
                 g = new Group(from);
                 groups.add(g);

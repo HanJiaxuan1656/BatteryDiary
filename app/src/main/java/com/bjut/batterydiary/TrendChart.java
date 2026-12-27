@@ -62,7 +62,7 @@ final class TrendChart extends View {
             max = Math.max(max, v);
         }
         long margin = Math.max(Analysis.MINUTE, (latest - earliest) / 20);
-        // 接电详情的两张图共用整段时间轴。换电源后或刚接入时，缺少速度的部分要留空。
+        // 充电详情的两张图共用整段时间轴。换电源后或刚接入时，缺少速度的部分要留空。
         boolean trim = count > 1 && metric != Metric.SPEED;
         this.start = trim ? Math.max(start, earliest - margin) : start;
         this.end = Math.max(this.start + 1, trim ? Math.min(end, latest + margin) : end);

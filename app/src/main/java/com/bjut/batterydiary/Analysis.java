@@ -9,6 +9,7 @@ final class Analysis {
     static final long MINUTE = 60_000L, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
     static final long DELAYED = 3 * MINUTE, MAX_GAP = 15 * MINUTE;
     static final int MIN_SESSIONS = 3;
+    static final int CHARGE_MINUTES = 5, CHARGE_GAIN = 20;
 
     static boolean adjacent(Sample a, Sample b) {
         return !b.boundary && b.time > a.time && b.time - a.time <= MAX_GAP;
@@ -45,14 +46,57 @@ final class Analysis {
             return (double) -change() * HOUR / duration();
         }
 
-        // CHARGE_COUNTER is remaining charge, not the full battery capacity.
-        double fullCapacity() {
-            if (running || !first.plugged() || change() < 20 || duration() < 5 * MINUTE
-                    || first.microampHours <= 0 || last.microampHours <= first.microampHours) {
-                return Double.NaN;
+        // 没有设计容量可核对时，只接受 Android 规定的 µAh 单位。
+        double fullCapacity() { return new ChargeRecord(this, 0).mah; }
+    }
+
+    /** 有充电记录不等于能估算满充容量。健康页和日记详情共用同一套判定。 */
+    static final class ChargeRecord {
+        enum Status { ACTIVE, TOO_SHORT, LOW_GAIN, NO_COUNTER, FLAT_COUNTER, OUTLIER,
+            NEED_DESIGN, DESIGN_MISMATCH, STANDARD, INFERRED_MAH }
+
+        final Session session;
+        final Status status;
+        final double mah;
+
+        ChargeRecord(Session s, int design) {
+            session = s;
+            int start = s.first.microampHours, end = s.last.microampHours;
+            double value = Double.NaN;
+            if (s.running) status = Status.ACTIVE;
+            else if (!s.first.plugged() || s.duration() < CHARGE_MINUTES * MINUTE) status = Status.TOO_SHORT;
+            else if (s.change() < CHARGE_GAIN) status = Status.LOW_GAIN;
+            else if (start <= 0 || end <= 0) status = Status.NO_COUNTER;
+            else if (end <= start) status = Status.FLAT_COUNTER;
+            else {
+                // CHARGE_COUNTER 是剩余电荷。按百分比增量外推满充电荷，标准 µAh 要除以 1000。
+                double raw = (end - start) * 100d / s.change();
+                if (inRange(raw / 1000)) {
+                    value = raw / 1000;
+                    status = Status.STANDARD;
+                } else if (!inRange(raw) || !tracksLevel(s, raw)) status = Status.OUTLIER;
+                else if (design <= 0) status = Status.NEED_DESIGN;
+                // 个别系统疑似直接返回 mAh。设计容量仅用于排除不可信的量级，不能当作实测值。
+                else if (raw < design * .5 || raw > design * 1.2) status = Status.DESIGN_MISMATCH;
+                else {
+                    value = raw;
+                    status = Status.INFERRED_MAH;
+                }
             }
-            double estimate = (last.microampHours - first.microampHours) / (10d * change());
-            return estimate >= 500 && estimate <= 30000 ? estimate : Double.NaN;
+            mah = value;
+        }
+
+        private static boolean inRange(double mah) { return mah >= 500 && mah <= 30000; }
+
+        private static boolean tracksLevel(Session s, double capacity) {
+            // 仅有首尾两点无法验证单位。要求至少一个远离两端的中间电量，且整段电荷
+            // 反推的电量与系统百分比相差不超过 5 个百分点。缺读数、混合单位均不换算。
+            boolean middle = false;
+            for (Sample p : s.samples) {
+                if (p.microampHours <= 0 || Math.abs(p.microampHours * 100d / capacity - p.level) > 5) return false;
+                if (p.level >= s.first.level + 5 && p.level <= s.last.level - 5) middle = true;
+            }
+            return middle;
         }
     }
 
@@ -82,13 +126,25 @@ final class Analysis {
         final int count;
         final double mah;
         final List<Estimate> estimates = new ArrayList<>();
+        final List<ChargeRecord> charges = new ArrayList<>();
+        boolean needsDesign, inferred;
 
-        Capacity(List<Session> history) {
+        Capacity(List<Session> history) { this(history, 0); }
+
+        Capacity(List<Session> history, int design) {
+            // 列表保留所有充电片段，包括正在充电、短时补电以及缺少传感器的片段。
+            for (Session s : history) {
+                if (!s.first.plugged()) continue;
+                ChargeRecord charge = new ChargeRecord(s, design);
+                charges.add(charge);
+                needsDesign |= charge.status == ChargeRecord.Status.NEED_DESIGN;
+                inferred |= charge.status == ChargeRecord.Status.INFERRED_MAH;
+            }
             // Oldest first. Each point uses only the valid sessions known at that time.
             List<Double> window = new ArrayList<>(10);
-            for (int i = history.size()-1; i >= 0; i--) {
-                Session s = history.get(i);
-                double value = s.fullCapacity();
+            for (int i = charges.size()-1; i >= 0; i--) {
+                ChargeRecord charge = charges.get(i);
+                double value = charge.mah;
                 if (!Double.isFinite(value)) continue;
                 if (window.size() == 10) window.remove(0);
                 window.add(value);
@@ -97,7 +153,7 @@ final class Analysis {
                 List<Double> sorted = new ArrayList<>(window);
                 Collections.sort(sorted);
                 double median = (sorted.get((size-1)/2) + sorted.get(size/2)) / 2;
-                estimates.add(new Estimate(s.last.time, median));
+                estimates.add(new Estimate(charge.session.last.time, median));
             }
             count = window.size();
             mah = estimates.isEmpty() ? Double.NaN : estimates.get(estimates.size()-1).mah;

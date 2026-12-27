@@ -355,7 +355,7 @@ final class UsagePage {
             ui.pair(box, "期间整机掉电", "约 " + pct(item.drop));
             ui.pair(box, "占累计掉电", pct(item.share(report.total.drop)));
         }
-        ui.add(box, ui.note("短暂切出不超过 1 分钟会合并展示，点按可展开。只计算实际前台时间，接电不计掉电。系统电量按整数变化，短时估算误差较大。"), 4);
+        ui.add(box, ui.note("切出不超过 " + MERGE_MINUTES + " 分钟会合并展示，点按可展开。切出期间不计入本应用的时长和掉电。接电只计时长，短时掉电估算误差较大。"), 4);
         groupPage(box, item.groups, item.groups.size(), report.range);
         new AlertDialog.Builder(app).setTitle(item.label).setView(scroll).setPositiveButton("关闭", null).show();
     }
@@ -369,8 +369,9 @@ final class UsagePage {
             ui.divider(box);
             LinearLayout header = ui.column();
             ui.pad(header, 0, 12);
-            String count = g.parts.size() == 1 ? "" : "  ·  " + g.parts.size() + " 段  ﹀";
-            ui.add(header, ui.text(interval(g, false) + count, 15, ui.ink, true), 0);
+            // 排行与明细都按合并后的时段展示，原始片段只在展开时出现。
+            String expand = g.parts.size() == 1 ? "" : "  ﹀";
+            ui.add(header, ui.text(interval(g, false) + expand, 15, ui.ink, true), 0);
             ui.add(header, ui.note(summary(g)), 4);
             ui.add(box, header, 0);
             if (g.parts.size() > 1) {

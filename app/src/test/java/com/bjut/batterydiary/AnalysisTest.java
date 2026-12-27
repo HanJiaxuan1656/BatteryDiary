@@ -104,6 +104,66 @@ public class AnalysisTest {
         assertEquals(5000, charge(10, 30, 10, 1000000).fullCapacity(), .01);
         assertEquals(4300, charge(40, 70, 12, 1290000).fullCapacity(), .01);
     }
+    @Test public void healthKeepsOngoingBriefAndRejectedChargesSeparateFromValidSamples() {
+        Session active = new Session(charge(20,50,10,1500000).samples, true);
+        Session missing = new Session(Arrays.asList(point(0,20,1,Sample.NA),point(10,50,1,Sample.NA)),false);
+        Session discharge = new Session(Collections.singletonList(point(0,80,0,4000000)),false);
+        Capacity c = new Capacity(Arrays.asList(active, discharge, charge(20,50,4,1500000),
+                charge(20,39,10,950000), missing, charge(20,50,10,0),charge(20,50,10,14000000),
+                charge(20,40,5,1000000)), 5000);
+        assertEquals(7,c.charges.size());
+        assertSame(active,c.charges.get(0).session);
+        assertEquals(ChargeRecord.Status.ACTIVE,c.charges.get(0).status);
+        assertEquals(ChargeRecord.Status.TOO_SHORT,c.charges.get(1).status);
+        assertEquals(ChargeRecord.Status.LOW_GAIN,c.charges.get(2).status);
+        assertEquals(ChargeRecord.Status.NO_COUNTER,c.charges.get(3).status);
+        assertEquals(ChargeRecord.Status.FLAT_COUNTER,c.charges.get(4).status);
+        assertEquals(ChargeRecord.Status.OUTLIER,c.charges.get(5).status);
+        assertEquals(ChargeRecord.Status.STANDARD,c.charges.get(6).status);
+        assertEquals(1,c.count);
+        assertTrue(Double.isNaN(c.mah));
+        assertTrue(c.estimates.isEmpty());
+    }
+
+    private Session milliampCharge(int capacity) {
+        return new Session(Arrays.asList(point(0,20,1,capacity*2/10),point(5,30,1,capacity*3/10),
+                point(10,40,1,capacity*4/10)),false);
+    }
+
+    @Test public void nonstandardUnitsRequireDesignAndConsistentHistoryWithoutRewritingCounters() {
+        Session latest = milliampCharge(4800);
+        List<Session> data = Arrays.asList(latest, milliampCharge(4700), milliampCharge(4900));
+        Capacity unknown = new Capacity(data);
+        assertTrue(unknown.needsDesign);
+        assertEquals(0,unknown.count);
+        assertEquals(3,unknown.charges.size());
+        assertEquals(ChargeRecord.Status.NEED_DESIGN,unknown.charges.get(0).status);
+        assertEquals(ChargeRecord.Status.DESIGN_MISMATCH,new ChargeRecord(latest,2500).status);
+        assertEquals(0,new Capacity(data,12000).count);
+        Capacity c = new Capacity(data,5000);
+        assertTrue(c.inferred);
+        assertFalse(c.needsDesign);
+        assertEquals(ChargeRecord.Status.INFERRED_MAH,c.charges.get(0).status);
+        assertEquals(3,c.count);
+        assertEquals(4800,c.mah,.001);
+        assertEquals(96,c.percent(5000),.001);
+        assertEquals(960,latest.first.microampHours);
+        assertEquals(1920,latest.last.microampHours);
+        assertEquals(0,new Capacity(data,0).count);
+    }
+
+    @Test public void noUnitGuessForSparseMixedOrUnrelatedCounterValues() {
+        Sample first = point(0,20,1,1000), last = point(10,40,1,2000);
+        for (List<Sample> rows : Arrays.asList(Arrays.asList(first,last),
+                Arrays.asList(first,point(5,20,1,1000),last),
+                Arrays.asList(first,point(5,30,1,1500000),last),
+                Arrays.asList(first,point(5,30,1,Sample.NA),last),
+                Arrays.asList(first,point(5,30,1,1100),last))) {
+            ChargeRecord check = new ChargeRecord(new Session(rows,false),5000);
+            assertEquals(ChargeRecord.Status.OUTLIER,check.status);
+            assertTrue(Double.isNaN(check.mah));
+        }
+    }
     @Test public void rejectShortOutlierMissingAndActiveSessions() {
         for (Session s : Arrays.asList(charge(20, 39, 10, 900000), charge(20, 50, 4, 1500000),
                 charge(20, 50, 10, -50000), charge(10, 40, 10, 14000000),
@@ -130,6 +190,7 @@ public class AnalysisTest {
         for (int i = 0; i < 18; i++) data.add(charge(10, 30, 12, 800000 + i*10000));
         Capacity c = new Capacity(data);
         assertEquals(10, c.count);
+        assertEquals(18, c.charges.size());
         assertEquals(4225, c.mah, .01);
         assertEquals(16, c.estimates.size());
         assertEquals(4800, c.estimates.get(0).value(0), .01);
