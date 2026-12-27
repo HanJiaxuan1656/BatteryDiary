@@ -21,9 +21,12 @@ final class Analysis {
     }
 
     static boolean shouldRecord(Sample last, Sample next) {
-        return last == null || last.source != next.source || last.level != next.level
-                || last.screen != next.screen
-                || next.time - last.time >= MINUTE || next.time < last.time;
+        return shouldRecord(last, next.time, next.level, next.source, next.screen);
+    }
+
+    static boolean shouldRecord(Sample last, long time, int level, int source, int screen) {
+        return last == null || last.source != source || last.level != level || last.screen != screen
+                || time - last.time >= MINUTE || time < last.time;
     }
 
     static final class Session {
@@ -203,9 +206,12 @@ final class Analysis {
     /** Once per plug-in, even if the level drops or the user edits the target. */
     static final class Alert {
         private boolean sent;
+        boolean pending(Sample s, int target) {
+            return !sent && s.plugged() && s.level >= target;
+        }
         boolean update(Sample s, boolean enabled, int target) {
             if (!s.plugged()) sent = false;
-            if (!enabled || sent || !s.plugged() || s.level < target) return false;
+            if (!enabled || !pending(s, target)) return false;
             sent = true;
             return true;
         }

@@ -23,6 +23,7 @@ final class Pages {
     private final List<Sample> rows;
     private final long now = System.currentTimeMillis();
     private final boolean running = RecorderService.running();
+    private Battery lastReading;
     Consumer<Battery> live;
 
     Pages(MainActivity app, Ui ui, LinearLayout body, List<Sample> rows) {
@@ -63,68 +64,98 @@ final class Pages {
         TextView level = ui.number(60, WHITE);
         level.setLetterSpacing(-.045f);
         lead.addView(level, MATCH_PARENT, ui.dp(80));
-        TextView estimate = ui.text("", 13, 0xffd0e6dd, false);
+        TextView estimate = ui.text("", 16, WHITE, true);
         ui.add(lead, estimate, 2);
         ui.weight(first, lead);
         ChargeDial dial = new ChargeDial(app);
         int dialSize = Math.min(ui.dp(134), Math.round(app.getResources().getDisplayMetrics().widthPixels * .33f));
         first.addView(dial, dialSize, dialSize);
         ui.add(hero, first, 0);
+        boolean hasSummary = today.total.hasData() || today.interruptedTime > 0
+                || night.total.offBattery > 0 || night.interruptedTime > 0;
+        if (hasSummary) dailySummary(today, night, openToday);
+        else app.controls(body, 12);
         LinearLayout metrics = ui.row();
         LinearLayout stats = ui.card(body, 12);
-        ui.pad(stats, 6, 14);
+        ui.pad(stats, 6, 0);
+        ui.pad(metrics, 0, 14);
         ui.add(stats, metrics, 0);
         TextView temp = ui.metric(metrics, "电池温度");
         TextView volts = ui.metric(metrics, "电压");
         TextView watts = ui.metric(metrics, "净功率");
-        app.controls(body, 12);
-        if (today.total.hasData() || today.interruptedTime > 0 || night.total.offBattery > 0 || night.interruptedTime > 0) {
-            dailySummary(today, night, openToday);
-        }
+        TextView arrow = ui.text("", 15, ui.green, true);
+        ui.pad(arrow, 6, 0);
+        metrics.addView(arrow);
+        LinearLayout extra = ui.column();
+        ui.pad(extra, 12, 12);
+        ui.add(stats, extra, 0);
+        Runnable expand = () -> {
+            extra.setVisibility(app.readingsOpen ? View.VISIBLE : View.GONE);
+            arrow.setText(app.readingsOpen ? "︿" : "﹀");
+            arrow.setContentDescription(app.readingsOpen ? "收起实时读数" : "展开实时读数");
+            if (app.readingsOpen) showReadings(extra, lastReading);
+        };
+        ui.action(metrics, ui.surface, 22, () -> {
+            app.readingsOpen = !app.readingsOpen;
+            expand.run();
+        });
+        expand.run();
+        if (hasSummary) app.controls(body, 12);
         LinearLayout history = ui.card(body, 12);
         LinearLayout label = ui.row();
         ui.weight(label, ui.text("近 6 小时", 17, ui.ink, true));
         label.addView(ui.text("查看趋势  ›", 14, ui.green, true));
         ui.add(history, label, 0);
-        ui.action(history, ui.surface, 22, () -> { app.metric = 0; app.window = 0; app.navigate(1); });
+        ui.action(history, ui.surface, 22, () -> {
+            app.metric = 0; app.window = 0; app.trendFrom = app.trendTo = 0;
+            app.navigate(1);
+        });
         if (rows.size() < 2) {
             empty(history, rows.isEmpty() ? "还没有电量曲线" : "已记录第一个采样点",
                     running ? "再记录一会儿，就能看到电量变化。" : "开启连续记录，从现在开始积累数据。");
         } else {
             chart(history, new TrendChart(app, rows, Metric.LEVEL, now-6*HOUR, now, false), 142);
         }
-        LinearLayout extra = ui.card(body, 12);
-        heading(extra, "实时读数");
-        TextView current = ui.pair(extra, "电流（系统原值）", "");
-        ui.divider(extra);
-        TextView charge = ui.pair(extra, "剩余电荷", "");
-        ui.divider(extra);
-        TextView source = ui.pair(extra, "电源类型", "");
-        ui.add(extra, ui.note("净功率由电池电压与电流估算，不代表充电器输出功率。"), 6);
         List<Session> historyRows = sessions(rows, running, now);
         Session latest = historyRows.isEmpty() ? null : historyRows.get(0);
         live = battery -> {
+            lastReading = battery;
+            if (app.readingsOpen) showReadings(extra, battery);
             if (battery == null) {
-                status.setText("暂时无法读取电池"); level.setText("—"); dial.setLevel(-1);
-                estimate.setText("请稍后再试");
-                for (TextView t : new TextView[]{temp,volts,watts,current,charge,source}) t.setText("—");
+                update(status, "暂时无法读取电池"); update(level, "—"); dial.setLevel(-1);
+                update(estimate, "请稍后再试");
+                for (TextView t : new TextView[]{temp,volts,watts}) update(t, "—");
                 return;
             }
             Sample s = battery.value;
-            status.setText(battery.state());
-            level.setText(app.getString(R.string.level_percent, s.level));
+            update(status, battery.state());
+            update(level, app.getString(R.string.level_percent, s.level));
             dial.setLevel(s.level);
             long left = remainingTime(latest, s);
-            if (s.plugged()) estimate.setText(battery.chargingHint(app, latest));
-            else if (left >= 0) estimate.setText(app.getString(R.string.remaining_time, duration(left)));
-            else estimate.setText(running ? "正在收集续航数据" : "尚未开启连续记录");
-            temp.setText(decimal(s.celsius(), 1, "°C"));
-            volts.setText(s.millivolts == Sample.NA ? "—" : decimal(s.millivolts/1000d, 2, " V"));
-            watts.setText(decimal(s.watts(), 2, " W"));
-            current.setText(s.microamps == Sample.NA ? "—" : decimal(s.microamps/1000d, 0, " mA"));
-            charge.setText(s.microampHours == Sample.NA ? "—" : decimal(s.microampHours/1000d, 0, " mAh"));
-            source.setText(Battery.sourceName(s.source));
+            if (s.plugged()) update(estimate, battery.chargingHint(app, latest));
+            else if (left >= 0) update(estimate, app.getString(R.string.remaining_time, duration(left)));
+            else update(estimate, running ? "正在收集续航数据" : "尚未开启连续记录");
+            update(temp, decimal(s.celsius(), 1, "°C"));
+            update(volts, s.millivolts == Sample.NA ? "—" : decimal(s.millivolts/1000d, 2, " V"));
+            update(watts, decimal(s.watts(), 2, " W"));
         };
+    }
+
+    // 首次展开时才创建明细，直接使用同一次实时读数，避免点击时再向系统采样。
+    private TextView current, charge, source;
+    private void showReadings(LinearLayout extra, Battery battery) {
+        if (current == null) {
+            current = ui.pair(extra, "电流（系统原值）", "");
+            ui.divider(extra);
+            charge = ui.pair(extra, "剩余电荷", "");
+            ui.divider(extra);
+            source = ui.pair(extra, "电源类型", "");
+            ui.add(extra, ui.note("净功率由电池电压与电流估算，不代表充电器输出功率。"), 6);
+        }
+        Sample s = battery == null ? null : battery.value;
+        update(current, s == null || s.microamps == Sample.NA ? "—" : decimal(s.microamps/1000d, 0, " mA"));
+        update(charge, s == null || s.microampHours == Sample.NA ? "—" : decimal(s.microampHours/1000d, 0, " mAh"));
+        update(source, s == null ? "—" : Battery.sourceName(s.source));
     }
 
     private void dailySummary(UsageReport today, UsageReport night, Runnable openToday) {
@@ -166,30 +197,74 @@ final class Pages {
 
     void trends() {
         ui.add(body, ui.segment(new String[]{"6 小时", "24 小时", "7 天"}, app.window,
-                i -> { app.window = i; app.reload(true); }), 0);
-        LinearLayout box = ui.card(body, 14);
+                i -> { app.window = i; app.trendFrom = app.trendTo = 0; app.reload(true); }), 0);
+        LinearLayout section = ui.column();
+        ui.add(body, section, 14);
+        renderTrend(section, new TrendWindow(rows, now - MainActivity.WINDOWS[app.window], now,
+                app.trendFrom, app.trendTo));
+    }
+
+    private void renderTrend(LinearLayout section, TrendWindow window) {
+        renderTrend(section, window, null);
+    }
+
+    private void renderTrend(LinearLayout section, TrendWindow window, TrendChart previous) {
+        // 全图随采样向前滚动，放大后记住绝对时间。各指标共享这个窗口和同一批原始读数。
+        app.trendFrom = window.full() ? 0 : window.from;
+        app.trendTo = window.full() ? 0 : window.to;
+        section.removeAllViews();
+        LinearLayout box = ui.card(section, 0);
         ui.add(box, ui.segment(new String[]{"电量", "温度", "净功率"}, app.metric,
-                i -> { app.metric = i; app.reload(true); }), 0);
+                i -> { app.metric = i; renderTrend(section, window); }), 0);
         Metric metric = Metric.values()[app.metric];
         if (rows.isEmpty()) {
             empty(box, "这个时段没有记录", running ? "可切换时间范围查看其他记录。" : "到概览开启连续记录，或选择其他时段。");
             return;
         }
-        TrendChart plot = new TrendChart(app, rows, metric, now-MainActivity.WINDOWS[app.window], now, true);
+        TrendChart plot = new TrendChart(app, rows, metric, window);
+        plot.restoreFocus(previous);
         chart(box, plot, 236);
-        if (plot.count == 0) return;
-        ui.add(box, ui.note("横轴按记录时间缩放。点按或拖动查看读数，断线处缺少连续采样。"), 14);
-        LinearLayout stats = ui.card(body, 14);
+        LinearLayout legend = ui.row();
+        legend.addView(ui.text("▬ 充电  ", 12, ui.green, true));
+        legend.addView(ui.text("▬ 放电", 12, app.getColor(R.color.blue), true));
+        TextView span = ui.text("图示 " + time(window.to - window.from), 12, ui.muted, false);
+        span.setGravity(Gravity.END);
+        ui.weight(legend, span);
+        ui.add(box, legend, 12);
+        if (rows.size() > 1 && window.end - window.start > TrendWindow.MIN_SPAN) {
+            LinearLayout tools = ui.row();
+            tools.setBackground(ui.shape(app.getColor(R.color.segment), 14));
+            trendButton(tools, "‹", "向前移动半屏", window.from > window.start, () -> renderTrend(section, window.move(-1)));
+            trendButton(tools, "缩小", "缩小", !window.full(),
+                    () -> renderTrend(section, window.zoom(false, plot.zoomFocus()), plot));
+            trendButton(tools, "还原", "还原全部时段", !window.full(), () -> renderTrend(section, window.reset()));
+            trendButton(tools, "放大", "放大", window.to - window.from > TrendWindow.MIN_SPAN,
+                    () -> renderTrend(section, window.zoom(true, plot.zoomFocus()), plot));
+            trendButton(tools, "›", "向后移动半屏", window.to < window.end, () -> renderTrend(section, window.move(1)));
+            ui.add(box, tools, 14);
+            ui.add(box, ui.note("拖动选点后可围绕该点放大，左右箭头移动时段。"), 10);
+        }
+        LinearLayout stats = ui.card(section, 12);
         LinearLayout metrics = ui.row();
         ui.metric(metrics, "最低" + metric.name).setText(metric.format(plot.min));
         ui.metric(metrics, "最高" + metric.name).setText(metric.format(plot.max));
         ui.metric(metrics, "有效采样").setText(String.valueOf(plot.count));
         ui.add(stats, metrics, 0);
-        if (metric == Metric.POWER) ui.add(body, ui.note("功率取电池端净功率的绝对值，充电和放电均显示为正数。"), 12);
+        ui.add(section, ui.note("色条按是否连接电源区分，充电含暂停和已充满。断线处缺少连续读数。"
+                + (metric == Metric.POWER ? "净功率显示绝对值。" : "")), 12);
     }
 
-    private void cycleSummary() {
-        ChargeAnalysis.Cycle cycle = ChargeAnalysis.latestCycle(rows);
+    private void trendButton(LinearLayout row, String text, String description, boolean enabled, Runnable action) {
+        TextView button = ui.text(text, text.length() == 1 ? 23 : 14, enabled ? ui.green : ui.muted, true);
+        button.setContentDescription(description);
+        button.setGravity(Gravity.CENTER);
+        button.setMinimumHeight(ui.dp(48));
+        if (enabled) ui.action(button, 0, 12, action);
+        else { button.setEnabled(false); button.setAlpha(.55f); }
+        ui.weight(row, button);
+    }
+
+    private void cycleSummary(ChargeAnalysis.Cycle cycle) {
         if (cycle == null) {
             if (!rows.isEmpty()) ui.add(body, ui.note("记录到充电和拔线后，这里会显示本轮用电。"), 12);
             return;
@@ -211,33 +286,53 @@ final class Pages {
     }
 
     void diary() {
+        renderDiary(sessions(rows, running, now), ChargeAnalysis.latestCycle(rows));
+    }
+    // 同一份快照只做一次分段，切换筛选无需重读近 30 天的采样。新记录到达时再更新快照。
+    private void renderDiary(List<Session> history, ChargeAnalysis.Cycle cycle) {
         ui.add(body, ui.segment(new String[]{"全部", "充电", "放电"}, app.filter,
-                i -> { app.filter = i; app.limit = 30; app.reload(true); }), 0);
-        if (app.filter != 1) cycleSummary();
-        List<Session> history = sessions(rows, running, now);
+                i -> {
+                    app.filter = i;
+                    app.limit = 30;
+                    body.removeAllViews();
+                    renderDiary(history, cycle);
+                }), 0);
+        if (app.filter != 1) cycleSummary(cycle);
+        LinearLayout list = ui.column();
+        ui.add(body, list, 0);
+        appendSessions(list, history, 0, app.limit, "", null);
+        ui.add(body, ui.note("近 30 天的记录按插拔电源分段。充电时长包含暂停和充满后未拔线的时间。采样中断时另起一段。"), 16);
+    }
+    private void appendSessions(LinearLayout list, List<Session> history, int start, int size, String previous, Sample newer) {
         int count = 0;
-        String previous = "";
-        Sample newer = null;
-        for (Session s : history) {
+        for (int index = start; index < history.size(); index++) {
+            Session s = history.get(index);
             boolean plugged = s.first.plugged();
             if (app.filter == 1 && !plugged || app.filter == 2 && plugged) {
                 newer = null; // Never report a gap across a hidden session.
                 continue;
             }
-            if (++count > app.limit) {
+            if (++count > size) {
+                int next = index;
+                String dayBefore = previous;
+                Sample adjacent = newer;
                 TextView more = ui.text("显示更多记录", 14, ui.green, true);
                 more.setGravity(Gravity.CENTER); ui.pad(more, 0, 15);
-                ui.action(more, ui.mint, 14, () -> { app.limit += 30; app.reload(false); });
-                ui.add(body, more, 12);
+                ui.action(more, ui.mint, 14, () -> {
+                    list.removeView(more);
+                    app.limit += 30;
+                    appendSessions(list, history, next, 30, dayBefore, adjacent);
+                });
+                ui.add(list, more, 12);
                 break;
             }
             if (newer != null && gap(s.last, newer)) {
-                ui.add(body, ui.note("采样中断 " + time(newer.time - s.last.time) + "  ·  "
+                ui.add(list, ui.note("采样中断 " + time(newer.time - s.last.time) + "  ·  "
                         + s.last.level + "% → " + newer.level + "%，" + netChange(s.last.level - newer.level)), 10);
             }
             newer = s.first;
             String day = date(s.first.time, "M 月 d 日   E");
-            if (!day.equals(previous)) ui.add(body, ui.text(day, 14, ui.muted, true), 20);
+            if (!day.equals(previous)) ui.add(list, ui.text(day, 14, ui.muted, true), 20);
             previous = day;
             LinearLayout tile = ui.row();
             ui.pad(tile, 16, 17);
@@ -254,11 +349,10 @@ final class Pages {
             ui.weight(tile, label);
             tile.addView(ui.text("›", 22, ui.muted, false));
             ui.action(tile, ui.surface, 19, () -> details(s));
-            ui.add(body, tile, 10);
+            ui.add(list, tile, 10);
         }
-        if (count == 0) empty(ui.card(body, 14), "暂无符合条件的日记",
+        if (count == 0) empty(ui.card(list, 14), "暂无符合条件的日记",
                 running ? "充电和放电会分别记录。" : "开启连续记录后，电源状态变化会自动分段。");
-        ui.add(body, ui.note("近 30 天的记录按插拔电源分段。充电时长包含暂停和充满后未拔线的时间。采样中断时另起一段。"), 16);
     }
 
     private void details(Session s) {
@@ -454,10 +548,10 @@ final class Pages {
                 healthLabel = running ? "正在积累样本" : "等待连续记录";
                 hint = running ? "正常使用和充电即可，无需刻意耗尽电池。" : "在概览开启连续记录，充电时即可查看进度。";
             }
-            health.setText(healthLabel); help.setText(hint);
-            state.setText(battery == null ? "未提供" : battery.healthName());
-            cycles.setText(battery == null || battery.cycles < 0 ? "未提供" : battery.cycles + " 次");
-            type.setText(battery == null || battery.technology == null || battery.technology.isEmpty() ? "未提供" : battery.technology);
+            update(health, healthLabel); update(help, hint);
+            update(state, battery == null ? "未提供" : battery.healthName());
+            update(cycles, battery == null || battery.cycles < 0 ? "未提供" : battery.cycles + " 次");
+            update(type, battery == null || battery.technology == null || battery.technology.isEmpty() ? "未提供" : battery.technology);
         };
     }
 

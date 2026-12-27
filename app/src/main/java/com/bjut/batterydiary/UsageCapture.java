@@ -8,6 +8,8 @@ import android.content.pm.PackageManager;
 import android.database.sqlite.SQLiteDatabase;
 import android.os.Build;
 import android.os.Process;
+import android.os.SystemClock;
+import android.util.LruCache;
 import java.util.ArrayList;
 import java.util.List;
 import static com.bjut.batterydiary.UsageReport.Span;
@@ -15,6 +17,8 @@ import static com.bjut.batterydiary.UsageReport.Span;
 /** Runs on the journal worker. Keep only foreground package names and times, not raw system events. */
 final class UsageCapture {
     private final Context app;
+    private final LruCache<String, String> labels = new LruCache<>(128);
+    private long labelsUntil;
     private Sample last;
     private long since, queryFrom;
     private ForegroundActivity foreground;
@@ -30,13 +34,23 @@ final class UsageCapture {
         } catch (RuntimeException unsupported) { return false; }
     }
     String label(String pkg) {
+        // 切换日、周、月时常遇到同一批应用。只短暂缓存成功读取的名称，不缓存授权状态。
+        long now = SystemClock.elapsedRealtime();
+        if (now >= labelsUntil) {
+            labels.evictAll();
+            labelsUntil = now + 2 * Analysis.MINUTE;
+        }
+        String cached = labels.get(pkg);
+        if (cached != null) return cached;
         try {
             PackageManager pm = app.getPackageManager();
             String label = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString().trim();
+            if (!label.isEmpty()) labels.put(pkg, label);
             return label.isEmpty() ? pkg : label;
         } catch (PackageManager.NameNotFoundException | RuntimeException e) { return pkg; }
     }
     void reset() {
+        labels.evictAll();
         last = null;
         tracking = unavailable = false;
         foreground = null;

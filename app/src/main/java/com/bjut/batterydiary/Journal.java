@@ -197,9 +197,11 @@ final class Journal extends SQLiteOpenHelper {
         long now = System.currentTimeMillis();
         String left = Long.toString(from - Analysis.MAX_GAP);
         String right = Long.toString(Math.min(now, to + Analysis.MAX_GAP));
+        // 直接按时间索引各取一条。部分 SQLite 环境对双端范围的 MIN(time) 会返回空值，
+        // 使跨越整个统计窗口的中断丢失右端点。外层仍按写入顺序，不能重排时钟回拨的记录。
         String sql = "SELECT * FROM reading WHERE time BETWEEN "
-                + "COALESCE((SELECT MAX(time) FROM reading WHERE time < ?), ?) AND "
-                + "COALESCE((SELECT MIN(time) FROM reading WHERE time > ? AND time <= ?), ?) ORDER BY rowid";
+                + "COALESCE((SELECT time FROM reading WHERE time < ? ORDER BY time DESC LIMIT 1), ?) AND "
+                + "COALESCE((SELECT time FROM reading WHERE time > ? AND time <= ? ORDER BY time LIMIT 1), ?) ORDER BY rowid";
         return readRows(db, sql, new String[]{left, left, right, Long.toString(now), right}, Integer.MAX_VALUE);
     }
     private List<Sample> readings(SQLiteDatabase db, long from, long to, int limit) {
@@ -297,12 +299,29 @@ final class Journal extends SQLiteOpenHelper {
             }
         }
     }
-    void load(long since, Consumer<List<Sample>> callback) {
-        long now = System.currentTimeMillis();
-        query(db -> readings(db, since, now, Integer.MAX_VALUE), callback);
+    // 快速切页时，尚未执行的页面查询可以直接丢弃，避免在单线程队列里阻塞后面的采样写入。
+    // 已经开始的读取仍正常结束，由界面检查请求序号。写入、备份与恢复永远不走这条取消路径。
+    static final class PageRead implements Runnable {
+        private volatile Runnable action;
+        PageRead(Runnable action) { this.action = action; }
+        void cancel() { action = null; }
+        @Override public void run() {
+            Runnable task = action;
+            action = null;
+            if (task != null) task.run();
+        }
     }
-    private <T> void query(Function<SQLiteDatabase, T> analyze, Consumer<T> callback) {
-        io.execute(() -> {
+    private PageRead enqueueRead(Runnable task) {
+        PageRead read = new PageRead(task);
+        io.execute(read);
+        return read;
+    }
+    PageRead load(long since, Consumer<List<Sample>> callback) {
+        long now = System.currentTimeMillis();
+        return query(db -> readings(db, since, now, Integer.MAX_VALUE), callback);
+    }
+    private <T> PageRead query(Function<SQLiteDatabase, T> analyze, Consumer<T> callback) {
+        return enqueueRead(() -> {
             try {
                 T result = analyze.apply(open());
                 main.post(() -> callback.accept(result));
@@ -323,10 +342,23 @@ final class Journal extends SQLiteOpenHelper {
         }
     }
     // Home only needs stored recovery times, never app names or a new system query.
-    void overview(long window, Consumer<Overview> callback) {
+    PageRead overview(long window, Consumer<Overview> callback) {
         UsageReport.Range day = new UsageReport.Range(null, UsageReport.DAY, System.currentTimeMillis(), ZoneId.systemDefault());
         long from = Math.min(day.to - window, day.lastNight().from);
-        query(db -> new Overview(reportReadings(db, from, day.to), day, window, spans(db, day, true)), callback);
+        return query(db -> {
+            List<Sample> rows = reportReadings(db, from, day.to);
+            // 补录只会落在采样缺口内。正常连续记录时不必每次刷新都去读前台应用表。
+            // 对相交而非完整落入当天的缺口也要查，避免跨午夜时丢掉当天的补录时长。
+            List<UsageReport.Span> recovered = Collections.emptyList();
+            for (int i = 1; i < rows.size(); i++) {
+                Sample a = rows.get(i - 1), b = rows.get(i);
+                if (a.time < day.to && b.time > day.from && Analysis.gap(a, b)) {
+                    recovered = spans(db, day, true);
+                    break;
+                }
+            }
+            return new Overview(rows, day, window, recovered);
+        }, callback);
     }
     private List<UsageReport.Span> spans(SQLiteDatabase db, UsageReport.Range range, boolean onlyRecovered) {
         List<UsageReport.Span> result = new ArrayList<>();
@@ -342,8 +374,10 @@ final class Journal extends SQLiteOpenHelper {
     static final class Comparison {
         final UsageReport week, month;
         Comparison(List<Sample> rows, UsageReport.Range today) {
-            week = UsageReport.summary(today.recentDays(7), rows);
-            month = UsageReport.summary(today.recentDays(30), rows);
+            UsageReport[] reports = UsageReport.summaries(new UsageReport.Range[]{
+                    today.recentDays(7), today.recentDays(30)}, rows);
+            week = reports[0];
+            month = reports[1];
         }
     }
     void compare(Consumer<Comparison> callback) {
@@ -407,8 +441,8 @@ final class Journal extends SQLiteOpenHelper {
             } catch (SQLiteException e) { main.post(() -> callback.accept(null)); }
         });
     }
-    void usage(UsageReport.Range range, UsageCallback callback) {
-        io.execute(() -> {
+    PageRead usage(UsageReport.Range range, UsageCallback callback) {
+        return enqueueRead(() -> {
             try {
                 SQLiteDatabase db = open();
                 capture.flush(db);

@@ -147,6 +147,11 @@ final class UsageReport {
         App(String pkg) { this.pkg = label = pkg; }
         double share(double total) { return total > 0 ? 100 * drop / total : Double.NaN; }
         long measuredDischarge() { return used - plugged - recovered; }
+        // 排行与亮屏报告使用相同的最低时长。接电、补录和短暂切出的时间不能稀释掉电率。
+        double dischargeRate() {
+            long measured = measuredDischarge();
+            return measured >= Totals.MIN_LIT_MINUTES * Analysis.MINUTE ? drop * Analysis.HOUR / measured : Double.NaN;
+        }
         void add(long from, long to, boolean charging, double loss, long midnight, long session, boolean timeOnly) {
             Group g = groups.isEmpty() ? null : groups.get(groups.size() - 1);
             // 同一应用短暂切出只合并展示。时长和掉电仍逐段累加，不能算上中间的其他应用。
@@ -167,6 +172,20 @@ final class UsageReport {
             if (timeOnly) recovered += to - from;
             drop += loss;
         }
+    }
+
+    enum Ranking { DROP, TIME, RATE }
+
+    List<App> ranked(Ranking ranking) {
+        // 原表按掉电量、时长降序，日报用它确定掉电最多的应用。稳定排序只改变副本的顺序，
+        // 并列时保留原顺序；零掉电是有效测量，必须排在无法计算速度的应用之前。
+        List<App> result = new ArrayList<>(apps);
+        if (ranking == Ranking.TIME) result.sort(Comparator.comparingLong((App a) -> a.used).reversed());
+        if (ranking == Ranking.RATE) result.sort(Comparator.comparingDouble((App a) -> {
+            double rate = a.dischargeRate();
+            return Double.isFinite(rate) ? rate : -1;
+        }).reversed());
+        return result;
     }
 
     final Range range;
@@ -202,10 +221,29 @@ final class UsageReport {
     static UsageReport[] summaries(Range[] ranges, List<Sample> samples) {
         double[] rates = lossRates(samples);
         UsageReport[] result = new UsageReport[ranges.length];
+        // 数据按写入顺序排列。时钟回拨时不能排序，否则会破坏会话边界，沿用完整遍历。
+        boolean ordered = true;
+        for (int i = 1; i < samples.size(); i++) {
+            if (samples.get(i).time < samples.get(i-1).time) { ordered = false; break; }
+        }
         for (int i = 0; i < ranges.length; i++) {
-            result[i] = new UsageReport(ranges[i], samples, Collections.emptyList(), rates);
+            Range r = ranges[i];
+            // 每晚只遍历窗口和两端的相邻读数。首尾都在窗口外的长中断也要能被看到。
+            int from = ordered ? Math.max(0, lowerBound(samples, r.from) - 1) : 0;
+            int to = ordered ? Math.min(samples.size(), lowerBound(samples, r.to) + 1) : samples.size();
+            result[i] = new UsageReport(r, samples, Collections.emptyList(), rates, from, to);
         }
         return result;
+    }
+
+    private static int lowerBound(List<Sample> rows, long time) {
+        int lo = 0, hi = rows.size();
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (rows.get(mid).time < time) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
     }
 
     /** Android typically quantizes battery level to integers. Spread a drop over the
@@ -230,12 +268,12 @@ final class UsageReport {
 
     /** Both streams are ordered. Split each sample interval at midnight and foreground transitions. */
     UsageReport(Range range, List<Sample> samples, List<Span> spans) {
-        this(range, samples, spans, lossRates(samples));
+        this(range, samples, spans, lossRates(samples), 0, samples.size());
     }
 
-    private UsageReport(Range range, List<Sample> samples, List<Span> spans, double[] rates) {
+    private UsageReport(Range range, List<Sample> samples, List<Span> spans, double[] rates, int fromIndex, int toIndex) {
         this.range = range;
-        for (int i = samples.size() - 1; i >= 0; i--) {
+        for (int i = toIndex - 1; i >= fromIndex; i--) {
             long time = samples.get(i).time;
             if (time >= range.from && time <= range.to) { lastSample = time; break; }
         }
@@ -245,7 +283,7 @@ final class UsageReport {
         long highWater = range.from, session = range.from;
         LocalDate date = range.first;
         long midnight = range.from, tomorrow = range.midnight(date.plusDays(1));
-        for (int i = 1; i < samples.size(); ++i) {
+        for (int i = fromIndex + 1; i < toIndex; ++i) {
             Sample a = samples.get(i - 1), b = samples.get(i);
             boolean gap = Analysis.gap(a, b);
             if (!gap && (!Analysis.adjacent(a, b) || a.screen == Sample.UNKNOWN)) {

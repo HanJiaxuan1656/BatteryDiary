@@ -52,6 +52,8 @@ public final class RecorderService extends Service {
     };
     private Sample last;
     private String shown;
+    private Battery queued;
+    private boolean wasPlugged = true;
 
     static SharedPreferences prefs(Context c) {
         return c.getSharedPreferences("settings", MODE_PRIVATE);
@@ -196,7 +198,8 @@ public final class RecorderService extends Service {
         // The sticky battery intent may still say "charging" immediately after unplugging.
         if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) awaitingUnplug = true;
         if (Intent.ACTION_POWER_CONNECTED.equals(action)) awaitingUnplug = false;
-        Battery battery = readBattery(Intent.ACTION_BATTERY_CHANGED.equals(action) ? event : null);
+        boolean batteryChange = Intent.ACTION_BATTERY_CHANGED.equals(action);
+        Battery battery = readBattery(batteryChange ? event : null);
         if (battery == null) {
             if (stats.invalidReading()) Journal.get(this).event("未取得有效电池读数 · " + source);
             guard.arm(false, false);
@@ -215,6 +218,11 @@ public final class RecorderService extends Service {
                 && battery.status == BatteryManager.BATTERY_STATUS_CHARGING
                 && prefs(this).getBoolean(CHARGE_GUARD_KEY, false);
         guard.arm(mayWake, recorded);
+        // 兜底策略已同步。只有重复电池广播可省去主线程任务；设置变化、状态切换以及
+        // 可能刚获通知权限的达标提醒仍照常处理。用已排队的状态比较，不能读主线程的 shown。
+        if (batteryChange && !recorded && queued != null && s == queued.value && battery.status == queued.status
+                && !(s.plugged() && s.level >= alertTarget(this) && prefs(this).getBoolean(ALERT_KEY, false))) return;
+        queued = battery;
         handler.post(() -> publish(battery, recorded));
     }
 
@@ -226,7 +234,7 @@ public final class RecorderService extends Service {
 
     private Battery readBattery(Intent event) {
         try {
-            return event == null ? Battery.read(this, last == null) : Battery.from(this, event, last == null);
+            return event == null ? Battery.read(this, last == null) : Battery.onChange(this, event, last);
         } catch (RuntimeException unavailable) {
             Log.w(SamplingGuard.TAG, "Battery read failed", unavailable);
             return null;
@@ -239,12 +247,15 @@ public final class RecorderService extends Service {
         if (recorded) BatteryWidget.refresh(this, battery);
         String label = s.level + "%  ·  " + battery.state();
         if (!label.equals(shown)) {
-            if (!s.plugged()) notifications.cancel(ALERT);
+            if (!s.plugged() && wasPlugged) notifications.cancel(ALERT);
+            wasPlugged = s.plugged();
             notifications.notify(ONGOING, ongoing(label));
             shown = label;
         }
         int target = alertTarget(this);
-        if (latch.update(s, prefs(this).getBoolean(ALERT_KEY, false) && canAlert(this), target)) {
+        // 只有可能发出提醒才向系统查询通知权限和渠道。拔线仍必须传给 latch，重置本轮提醒。
+        boolean enabled = latch.pending(s, target) && prefs(this).getBoolean(ALERT_KEY, false);
+        if (latch.update(s, enabled && canAlert(this), target)) {
             notifications.notify(ALERT, new Notification.Builder(this, REMINDER)
                     .setSmallIcon(R.drawable.ic_status).setContentTitle("电量已达到 " + target + "%")
                     .setContentText("当前电量 " + s.level + "%，可以按需断开电源。")

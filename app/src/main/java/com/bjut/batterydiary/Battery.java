@@ -22,20 +22,34 @@ final class Battery {
     }
 
     static Battery from(Context context, Intent i, boolean boundary) {
+        return from(context, i, boundary, null);
+    }
+
+    // 仅供 ACTION_BATTERY_CHANGED 使用。界面、定时兜底和停录等强制采样始终读完整属性。
+    static Battery onChange(Context context, Intent i, Sample last) {
+        return from(context, i, last == null, last);
+    }
+
+    private static Battery from(Context context, Intent i, boolean boundary, Sample last) {
         if (i == null || !i.getBooleanExtra(EXTRA_PRESENT, true)) return null;
         int raw = i.getIntExtra(EXTRA_LEVEL, -1), scale = i.getIntExtra(EXTRA_SCALE, 0);
         int source = i.getIntExtra(EXTRA_PLUGGED, -1);
         if (scale <= 0 || raw < 0 || raw > scale || source < 0) return null;
+        int level = Math.round(raw * 100f / scale), screen = screen(context);
+        long time = System.currentTimeMillis();
+        // 温度、电压等变动也会引起广播。若本次不会入库，复用上次读数而不创建伪采样，
+        // 仍从新广播读取充电状态，让暂停充电、充满等变化及时更新通知和唤醒策略。
+        if (last != null && !Analysis.shouldRecord(last, time, level, source, screen)) return new Battery(last, i);
         BatteryManager bm = context.getSystemService(BatteryManager.class);
         int current = property(bm, BATTERY_PROPERTY_CURRENT_NOW);
         int charge = property(bm, BATTERY_PROPERTY_CHARGE_COUNTER);
         int temperature = i.getIntExtra(EXTRA_TEMPERATURE, Sample.NA);
         int mv = i.getIntExtra(EXTRA_VOLTAGE, Sample.NA);
-        Sample s = new Sample(System.currentTimeMillis(), Math.round(raw * 100f / scale), source,
+        Sample s = new Sample(time, level, source,
                 temperature >= -500 && temperature <= 1200 ? temperature : Sample.NA,
                 mv > 0 && mv <= 20000 ? mv : Sample.NA,
                 Math.abs((long) current) <= 30_000_000 ? current : Sample.NA,
-                charge > 0 && charge <= 30_000_000 ? charge : Sample.NA, boundary, screen(context));
+                charge > 0 && charge <= 30_000_000 ? charge : Sample.NA, boundary, screen);
         return new Battery(s, i);
     }
 

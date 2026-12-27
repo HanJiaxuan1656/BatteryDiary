@@ -25,56 +25,96 @@ final class TrendChart extends View {
     }
     private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path line = new Path();
+    private final Path charging = new Path(), discharging = new Path();
     private final List<Sample> points;
     private final Metric metric;
-    private final int plotColor, muted, grid, surface;
+    private final int plotColor, muted, grid, surface, green, blue;
     private final long start, end;
     private final float d;
-    private final boolean interactive;
+    private final boolean interactive, timeline;
     private int selected = -1;
+    // 只索引本指标有效的采样点。趋势图持有的是本次查询的快照，不会原地追加数据。
+    private final int[] valid;
+    private boolean ordered = true;
+    private float[] starts = new float[0];
+    private final String[] timeLabels = new String[3], scaleLabels = new String[3];
+    private String focusLabel;
+    private final String description;
     private final double[] speeds;
     private float low, high;
     double min = Double.NaN, max = Double.NaN;
     int count;
 
     TrendChart(Context c, List<Sample> data, Metric metric, long start, long end, boolean interactive) {
+        this(c, data, metric, start, end, interactive, null);
+    }
+
+    TrendChart(Context c, List<Sample> data, Metric metric, TrendWindow window) {
+        this(c, data, metric, window.from, window.to, true, window);
+    }
+
+    private TrendChart(Context c, List<Sample> data, Metric metric, long start, long end,
+                       boolean interactive, TrendWindow window) {
         super(c);
+        timeline = window != null;
         d = getResources().getDisplayMetrics().density;
         this.metric = metric;
         plotColor = c.getColor(metric.color);
         muted = c.getColor(R.color.muted);
         grid = c.getColor(R.color.line);
         surface = c.getColor(R.color.surface);
+        green = c.getColor(R.color.green);
+        blue = c.getColor(R.color.blue);
         // Keep new installations readable instead of squeezing several minutes into a pixel.
         long earliest = end, latest = start;
         this.points = data;
         this.interactive = interactive;
+        valid = new int[data.size()];
+        boolean hasSamples = false;
         // 净增速由一段采样共同决定，只计算一次；绘制和拖动都使用同一组数值。
         speeds = metric == Metric.SPEED ? ChargeAnalysis.speeds(points) : null;
         for (int i = 0; i < data.size(); i++) {
             Sample s = data.get(i);
+            if (timeline && (s.time < start || s.time > end)) continue;
+            hasSamples = true;
             double v = valueAt(i);
             if (!Double.isFinite(v)) continue;
             earliest = Math.min(earliest, s.time);
             latest = Math.max(latest, s.time);
-            if (count++ == 0) min = max = v;
+            if (count == 0) min = max = v;
+            else if (s.time <= data.get(valid[count-1]).time) ordered = false;
+            valid[count++] = i;
             min = Math.min(min, v);
             max = Math.max(max, v);
         }
         long margin = Math.max(Analysis.MINUTE, (latest - earliest) / 20);
         // 充电详情的两张图共用整段时间轴。换电源后或刚接入时，缺少速度的部分要留空。
-        boolean trim = count > 1 && metric != Metric.SPEED;
+        boolean trim = !timeline && count > 1 && metric != Metric.SPEED;
         this.start = trim ? Math.max(start, earliest - margin) : start;
         this.end = Math.max(this.start + 1, trim ? Math.min(end, latest + margin) : end);
+        String pattern = this.end - this.start >= Analysis.DAY ? "M/d HH:mm" : "HH:mm";
+        for (int i = 0; i <= 2; i++) timeLabels[i] = date(this.start + (this.end - this.start) * i / 2, pattern);
         if (count != 0) {
-            if (metric == Metric.LEVEL) { low = 0; high = 100; }
-            else if (metric == Metric.TEMPERATURE) {
+            if (metric == Metric.LEVEL) {
+                // 全图固定百分比刻度；局部放大时保留上下两格余量，平缓的小幅掉电也能看清。
+                boolean zoomed = window != null && !window.full();
+                low = zoomed ? (float) Math.max(0, min - 2) : 0;
+                high = zoomed ? (float) Math.min(100, max + 2) : 100;
+            } else if (metric == Metric.TEMPERATURE) {
                 low = (float) Math.floor(min - 1); high = (float) Math.ceil(max + 1);
             } else {
                 low = (float) Math.min(0, Math.floor(min));
                 high = (float) Math.max(1, Math.ceil(max));
             }
-            setContentDescription(metric.name + "最低 " + metric.format(min) + "，最高 " + metric.format(max));
+            for (int i = 0; i <= 2; i++) {
+                float value = low + (high - low) * i / 2;
+                scaleLabels[i] = decimal(value, value % 1 == 0 ? 0 : 1, metric.unit);
+            }
+            description = metric.name + "最低 " + metric.format(min) + "，最高 " + metric.format(max);
+            updateFocus(-1);
+        } else {
+            description = !hasSamples ? "此时段没有记录" : metric == Metric.SPEED ? "暂无连续的充电速度样本" : "设备未提供这项数据";
+            setContentDescription(description);
         }
         setClickable(interactive && count > 0);
     }
@@ -89,7 +129,7 @@ final class TrendChart extends View {
     private float left() { return (metric == Metric.SPEED ? 60 : 38)*d; }
     private float right() { return getWidth() - 6*d; }
     private float top() { return (interactive ? 32 : 13)*d; }
-    private float bottom() { return getHeight() - 27*d; }
+    private float bottom() { return getHeight() - (timeline ? 40 : 27)*d; }
     private float x(Sample s) { return left() + (right()-left()) * (float)(s.time-start) / (end-start); }
     private float y(double value) { return bottom() - (float)(value-low) / (high-low) * (bottom()-top()); }
 
@@ -98,10 +138,67 @@ final class TrendChart extends View {
         ink.setColor(color); ink.setTextSize(11*d); ink.setTextAlign(align);
         c.drawText(text, x, y, ink);
     }
+
+    // 坐标只依赖尺寸和这批读数。拖动时复用曲线，不能把无读数、重启和长缺口两侧连起来。
+    @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+        super.onSizeChanged(w, h, oldW, oldH);
+        if (timeline) buildTimeline();
+        line.rewind();
+        float[] dots = new float[2 * count];
+        int length = 0;
+        for (int j = 0; j < count; j++) {
+            int i = valid[j];
+            Sample s = points.get(i);
+            float px = x(s), py = y(valueAt(i));
+            if (j > 0 && valid[j-1] == i-1 && Analysis.adjacent(points.get(i-1), s)) {
+                line.lineTo(px, py);
+            } else {
+                line.moveTo(px, py);
+                dots[length++] = px;
+                dots[length++] = py;
+            }
+        }
+        starts = java.util.Arrays.copyOf(dots, length);
+    }
+
+    // 只标出有连续观测的同一电源状态。两种颜色之间留白，不猜测插拔瞬间或缺口里的状态；
+    // 温度、电流等传感器缺失不影响电源标记。合并连续区间，避免长图每帧绘制上万根小线。
+    private void buildTimeline() {
+        charging.rewind();
+        discharging.rewind();
+        float y = bottom() + 13*d;
+        for (int i = 0; i < points.size();) {
+            Sample first = points.get(i++), last = first;
+            while (i < points.size()) {
+                Sample next = points.get(i);
+                if (!Analysis.adjacent(last, next) || last.plugged() != next.plugged()) break;
+                last = next;
+                i++;
+            }
+            if (first == last || last.time <= start || first.time >= end) continue;
+            Path band = first.plugged() ? charging : discharging;
+            band.moveTo(Math.max(left(), x(first)), y);
+            band.lineTo(Math.min(right(), x(last)), y);
+        }
+    }
     @Override protected void onDraw(Canvas c) {
+        if (timeline) {
+            ink.setStyle(Paint.Style.STROKE);
+            ink.setStrokeWidth(5*d);
+            ink.setStrokeCap(Paint.Cap.BUTT);
+            ink.setColor(green);
+            c.drawPath(charging, ink);
+            ink.setColor(blue);
+            c.drawPath(discharging, ink);
+        }
+        float base = getHeight() - 4*d;
+        label(c, timeLabels[0], left(), base, Paint.Align.LEFT, muted);
+        if (right() - left() > 3 * ink.measureText(timeLabels[1]) + 12*d) {
+            label(c, timeLabels[1], (left()+right())/2, base, Paint.Align.CENTER, muted);
+        }
+        label(c, timeLabels[2], right(), base, Paint.Align.RIGHT, muted);
         if (count == 0) {
-            label(c, points.isEmpty() ? "此时段没有记录" : metric == Metric.SPEED ? "暂无连续的充电速度样本" : "设备未提供这项数据",
-                    getWidth()/2f, getHeight()/2f, Paint.Align.CENTER, muted);
+            label(c, description, getWidth()/2f, getHeight()/2f, Paint.Align.CENTER, muted);
             return;
         }
         for (int i = 0; i <= 2; ++i) {
@@ -109,54 +206,75 @@ final class TrendChart extends View {
             float py = y(value);
             ink.setColor(grid); ink.setStrokeWidth(d);
             c.drawLine(left(), py, right(), py, ink);
-            label(c, decimal(value, value % 1 == 0 ? 0 : 1, metric.unit), left()-6*d, py+4*d, Paint.Align.RIGHT, muted);
+            label(c, scaleLabels[i], left()-6*d, py+4*d, Paint.Align.RIGHT, muted);
         }
-        String pattern = end - start >= Analysis.DAY ? "M/d HH:mm" : "HH:mm";
-        float base = getHeight() - 4*d;
-        label(c, date(start, pattern), left(), base, Paint.Align.LEFT, muted);
-        label(c, date((start+end)/2, pattern), (left()+right())/2, base, Paint.Align.CENTER, muted);
-        label(c, date(end, pattern), right(), base, Paint.Align.RIGHT, muted);
         ink.setStyle(Paint.Style.STROKE);
         ink.setStrokeWidth(2.4f*d); ink.setStrokeCap(Paint.Cap.ROUND); ink.setStrokeJoin(Paint.Join.ROUND);
         ink.setColor(plotColor);
-        line.rewind();
-        Sample prev = null;
-        int latest = -1;
-        for (int i = 0; i < points.size(); i++) {
-            Sample s = points.get(i);
-            double v = valueAt(i);
-            if (!Double.isFinite(v)) { prev = null; continue; }
-            float px = x(s), py = y(v);
-            if (prev != null && Analysis.adjacent(prev, s)) line.lineTo(px, py);
-            else { line.moveTo(px, py); c.drawPoint(px, py, ink); }
-            prev = s;
-            latest = i;
-        }
+        c.drawPoints(starts, ink);
         c.drawPath(line, ink);
-        int index = selected < 0 ? latest : selected;
-        if (index < 0) return;
+        int index = selected < 0 ? valid[count-1] : selected;
         Sample focus = points.get(index);
         float px = x(focus), py = y(valueAt(index));
         if (interactive) {
             ink.setStrokeWidth(d); ink.setColor(muted); ink.setAlpha(100);
             if (selected >= 0) c.drawLine(px, top(), px, bottom(), ink);
-            label(c, date(focus.time, "M/d HH:mm") + "    " + metric.format(valueAt(index)),
-                    right(), 14*d, Paint.Align.RIGHT, plotColor);
+            label(c, focusLabel, right(), 14*d, Paint.Align.RIGHT, plotColor);
         }
         ink.setStyle(Paint.Style.FILL);
         ink.setColor(surface); c.drawCircle(px, py, 5*d, ink);
         ink.setColor(plotColor); c.drawCircle(px, py, 3.5f*d, ink);
     }
 
+    private void updateFocus(int index) {
+        selected = index;
+        int i = index < 0 ? valid[count-1] : index;
+        Sample s = points.get(i);
+        String power = !timeline ? "" : s.plugged() ? "    充电" : "    放电";
+        focusLabel = date(s.time, "M/d HH:mm") + power + "    " + metric.format(valueAt(i));
+        setContentDescription(index < 0 ? description : description + "，选中 " + focusLabel);
+    }
+
+    long zoomFocus() {
+        return selected >= 0 ? points.get(selected).time : start + (end - start) / 2;
+    }
+
+    // 只在同一份快照内复用选点。连续放大边缘的读数时，不能把下一次的中心移回图中央。
+    void restoreFocus(TrendChart previous) {
+        if (previous != null && previous.points == points && previous.selected >= 0
+                && java.util.Arrays.binarySearch(valid, 0, count, previous.selected) >= 0) {
+            updateFocus(previous.selected);
+        }
+    }
+
+    // 正常记录按时间递增，只需比较触点左右的两个有效读数。用户回拨系统时间时保留写入顺序。
+    private int nearest(float touch) {
+        if (!ordered || right() <= left()) {
+            int best = valid[0];
+            float distance = Math.abs(x(points.get(best)) - touch);
+            for (int j = 1; j < count; j++) {
+                float next = Math.abs(x(points.get(valid[j])) - touch);
+                if (next < distance) { best = valid[j]; distance = next; }
+            }
+            return best;
+        }
+        int lo = 0, hi = count;
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (x(points.get(valid[mid])) < touch) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == count || (lo > 0 && touch - x(points.get(valid[lo-1])) <= x(points.get(valid[lo])) - touch)) lo--;
+        return valid[lo];
+    }
+
     @Override public boolean onTouchEvent(MotionEvent e) {
         if (!isClickable()) return super.onTouchEvent(e);
-        if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) { selected = -1; invalidate(); return true; }
-        float best = Float.POSITIVE_INFINITY;
-        for (int i = 0; i < points.size(); i++) {
-            float distance = Math.abs(x(points.get(i)) - e.getX());
-            if (distance < best && Double.isFinite(valueAt(i))) { best = distance; selected = i; }
+        int next = e.getActionMasked() == MotionEvent.ACTION_CANCEL ? -1 : nearest(e.getX());
+        if (next != selected) {
+            updateFocus(next);
+            invalidate();
         }
-        invalidate();
         if (e.getActionMasked() == MotionEvent.ACTION_UP) performClick();
         return true;
     }

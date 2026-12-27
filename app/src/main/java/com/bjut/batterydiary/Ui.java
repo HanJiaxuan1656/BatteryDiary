@@ -73,6 +73,10 @@ final class Ui {
         t.setLineSpacing(dp(3), 1);
         return t;
     }
+    // 电压、温度与系统状态常连续多次相同。相等时不触发 TextView 重新排版。
+    static void update(TextView view, String value) {
+        if (!value.contentEquals(view.getText())) view.setText(value);
+    }
     TextView number(int size, int color) {
         TextView t = text("", size, color, true);
         t.setMaxLines(1);
@@ -155,7 +159,7 @@ final class Ui {
             item.setGravity(Gravity.CENTER);
             item.setMinHeight(dp(38));
             item.setSelected(selected);
-            action(item, selected ? surface : 0, 12, () -> onSelect.accept(index));
+            action(item, selected ? surface : 0, 12, () -> { if (!selected) onSelect.accept(index); });
             weight(group, item);
         }
         return group;

@@ -41,16 +41,21 @@ public final class MainActivity extends Activity {
     static final long[] WINDOWS = {6 * Analysis.HOUR, Analysis.DAY, 7 * Analysis.DAY};
     private static final int ALERT_REQUEST = 80, TRACK_REQUEST = 81, UPDATE_REQUEST = 82;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Runnable journalChanged = () -> reload(false);
+    private final Runnable journalChanged = this::onJournalChanged;
+    private Journal.PageRead pageRead;
+    private boolean visible, settingsRunning;
+    private int[] offsets = new int[TITLES.length];
+    private int restoreY = -1;
     private final Runnable liveRefresh = new Runnable() {
         @Override public void run() {
-            if (status != null) status.setText(getString(R.string.sampling_status, recordingStatus()));
-            if (pages != null && pages.live != null) pages.live.accept(Battery.read(MainActivity.this, false));
+            if (!visible || pages == null || pages.live == null) return;
+            if (status != null) Ui.update(status, getString(R.string.sampling_status, recordingStatus()));
+            pages.live.accept(Battery.read(MainActivity.this, false));
             handler.postDelayed(this, 5000);
         }
     };
     private Ui ui;
-    private TextView status;
+    private TextView status, reportBack;
     private ScrollView scroll;
     private LinearLayout header, tabs, body;
     private Journal journal;
@@ -61,6 +66,8 @@ public final class MainActivity extends Activity {
     private UsagePage usage;
     private int page, previous, guideFrom, request;
     int metric, window = 1, filter, limit = 30;
+    boolean readingsOpen;
+    long trendFrom, trendTo;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -68,6 +75,13 @@ public final class MainActivity extends Activity {
             page = state.getInt("page"); previous = state.getInt("previous");
             guideFrom = state.getInt("guideFrom");
             metric = state.getInt("metric"); window = state.getInt("window"); filter = state.getInt("filter");
+            limit = state.getInt("diaryLimit", 30);
+            readingsOpen = state.getBoolean("readingsOpen");
+            trendFrom = state.getLong("trendFrom");
+            trendTo = state.getLong("trendTo");
+            int[] saved = state.getIntArray("offsets");
+            if (saved != null && saved.length == offsets.length) offsets = saved;
+            restoreY = offsets[page];
         }
         ui = new Ui(this);
         usage = new UsagePage(this, ui, state);
@@ -89,7 +103,16 @@ public final class MainActivity extends Activity {
         header = ui.row();
         ui.pad(header, 20, 12);
         ui.add(root, header, 0);
-        scroll = new ScrollView(this);
+        scroll = new ScrollView(this) {
+            @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+                super.onLayout(changed, l, t, r, b);
+                // 等异步查询返回并测量完内容，再恢复阅读位置；空白过渡帧不能消耗这个位置。
+                if (restoreY >= 0 && body.getChildCount() > 0) {
+                    scrollTo(0, restoreY);
+                    restoreY = -1;
+                }
+            }
+        };
         scroll.setVerticalScrollBarEnabled(false);
         body = ui.column();
         int margin = Math.max(ui.dp(16), (getResources().getDisplayMetrics().widthPixels - ui.dp(580)) / 2);
@@ -108,17 +131,23 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         usage.save(out);
+        offsets[page] = readingPosition();
+        out.putIntArray("offsets", offsets.clone());
+        out.putInt("diaryLimit", limit);
+        out.putBoolean("readingsOpen", readingsOpen);
+        out.putLong("trendFrom", trendFrom);
+        out.putLong("trendTo", trendTo);
         out.putInt("page", page); out.putInt("previous", previous);
         out.putInt("guideFrom", guideFrom);
         out.putInt("metric", metric); out.putInt("window", window); out.putInt("filter", filter);
     }
     @Override protected void onStart() {
         super.onStart();
+        visible = true;
         BatteryWidget.refresh(this, null);
         checkpoint();
         journal.listener = journalChanged;
         if (page != BACKGROUND) reload(false);
-        handler.postDelayed(liveRefresh, 5000);
         if (!PREVIEW) updates.start();
     }
     @Override protected void onResume() {
@@ -127,9 +156,11 @@ public final class MainActivity extends Activity {
         if (page == BACKGROUND) reload(false);
     }
     @Override protected void onStop() {
+        visible = false;
         if (journal.listener == journalChanged) journal.listener = null;
         if (!isChangingConfigurations()) checkpoint();
         ++request;
+        if (pageRead != null) pageRead.cancel();
         handler.removeCallbacks(liveRefresh);
         updates.stop();
         super.onStop();
@@ -148,18 +179,57 @@ public final class MainActivity extends Activity {
         if (!PREVIEW && UpdateJob.enabled(this)) updates.check(false);
     }
     @Override public void onBackPressed() {
-        if (page == BACKGROUND) navigate(guideFrom);
-        else if (page == SETTINGS) navigate(previous);
+        if (page == BACKGROUND) navigate(guideFrom, true);
+        else if (page == SETTINGS) navigate(previous, true);
+        else if (page == USAGE && usage.fromReport()) usage.returnToReport();
         else if (page != 0) navigate(0);
         else super.onBackPressed();
     }
-    void navigate(int next) {
+    int readingPosition() { return restoreY < 0 ? scroll.getScrollY() : restoreY; }
+    void scrollToSection(View section) {
+        restoreY = -1;
+        scroll.scrollTo(0, Math.max(0, section.getTop() - ui.dp(12)));
+    }
+    void navigate(int next) { navigate(next, false); }
+    private void navigate(int next, boolean resumePosition) {
+        offsets[page] = readingPosition();
+        restoreY = resumePosition ? offsets[next] : 0;
         if (next == BACKGROUND) guideFrom = page;
         if (next == SETTINGS && page != BACKGROUND) previous = page;
         if (next == USAGE) checkpoint();
         page = next;
+        body.removeAllViews();
         chrome();
-        reload(true);
+        reload(false);
+    }
+    private void selectTab(int index) {
+        if (page != index) navigate(index, true);
+        else {
+            if (restoreY >= 0) restoreY = 0;
+            scroll.scrollTo(0, 0);
+        }
+    }
+    void changePeriod(int offset) {
+        restoreY = offset;
+        body.removeAllViews();
+        syncReportBack();
+        reload(false);
+    }
+
+    private void syncReportBack() {
+        if (reportBack == null) return;
+        reportBack.setVisibility(usage.fromReport() ? View.VISIBLE : View.GONE);
+        Ui.update(reportBack, usage.fromReport() ? usage.returnLabel() : "");
+    }
+
+    private TextView headerAction(String title, Runnable click) {
+        TextView button = ui.text(title, 14, ui.green, true);
+        ui.pad(button, 10, 12);
+        button.setMinimumHeight(ui.dp(44));
+        button.setGravity(Gravity.CENTER);
+        ui.action(button, 0, 12, click);
+        header.addView(button);
+        return button;
     }
 
     private void chrome() {
@@ -170,9 +240,13 @@ public final class MainActivity extends Activity {
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         if (subpage) title.setPadding(ui.dp(12), 0, 0, 0);
         ui.weight(header, title);
+        reportBack = page == USAGE ? headerAction("", usage::returnToReport) : null;
+        syncReportBack();
+        if (page == SETTINGS && !PREVIEW) headerAction("手动检查更新", () -> updates.check(true));
         if (!subpage) header.addView(headerButton(R.drawable.ic_settings, "设置", () -> navigate(SETTINGS)));
         tabs.removeAllViews();
         tabs.setVisibility(subpage ? View.GONE : View.VISIBLE);
+        if (subpage) return;
         for (int i = 0; i < TABS.length; i++) {
             int index = i == 4 ? USAGE : i, color = page == index ? ui.green : ui.muted;
             LinearLayout item = ui.column();
@@ -185,7 +259,7 @@ public final class MainActivity extends Activity {
             item.addView(caption);
             item.setMinimumHeight(ui.dp(56));
             item.setSelected(page == index);
-            ui.action(item, Color.TRANSPARENT, 16, () -> navigate(index));
+            ui.action(item, Color.TRANSPARENT, 16, () -> selectTab(index));
             ui.weight(tabs, item);
         }
     }
@@ -198,11 +272,19 @@ public final class MainActivity extends Activity {
         return button;
     }
 
+    private void onJournalChanged() {
+        // 这些页面没有历史曲线。常规写入不能打断设置交互，服务启停仍需同步开关。
+        if (page == BACKGROUND || (page == SETTINGS && settingsRunning == running())) return;
+        reload(false);
+    }
+
     /** Ignore stale reads after switching tabs or stopping the activity. */
     void reload(boolean resetScroll) {
         int key = ++request;
+        if (pageRead != null) pageRead.cancel();
+        handler.removeCallbacks(liveRefresh);
         status = null;
-        if (resetScroll) scroll.scrollTo(0, 0);
+        if (resetScroll) { restoreY = 0; body.removeAllViews(); }
         if (page == SETTINGS || page == BACKGROUND) {
             pages = null;
             body.removeAllViews();
@@ -212,7 +294,7 @@ public final class MainActivity extends Activity {
         }
         if (page == USAGE) {
             pages = null;
-            journal.usage(usage.range(), (report, daily, weekly, unavailable) -> {
+            pageRead = journal.usage(usage.range(), (report, daily, weekly, unavailable) -> {
                 if (key != request) return;
                 body.removeAllViews();
                 if (report == null || journal.error) {
@@ -224,16 +306,16 @@ public final class MainActivity extends Activity {
             return;
         }
         if (page == 0) {
-            journal.overview(WINDOWS[0], data -> {
+            pageRead = journal.overview(WINDOWS[0], data -> {
                 if (key != request || !preparePage(data != null)) return;
                 pages = new Pages(this, ui, body, data.recent);
                 pages.overview(data.today, data.night, usage::openToday);
-                pages.live.accept(Battery.read(this, false));
+                liveRefresh.run();
             });
             return;
         }
         long range = page == 1 ? WINDOWS[window] : 30 * Analysis.DAY;
-        journal.load(System.currentTimeMillis() - range, data -> {
+        pageRead = journal.load(System.currentTimeMillis() - range, data -> {
             if (key != request || !preparePage(data != null)) return;
             pages = new Pages(this, ui, body, data);
             switch (page) {
@@ -241,7 +323,7 @@ public final class MainActivity extends Activity {
                 case 2: pages.diary(); break;
                 case 3: pages.health(); break;
             }
-            if (pages.live != null) pages.live.accept(Battery.read(this, false));
+            if (pages.live != null) liveRefresh.run();
         });
     }
     private boolean preparePage(boolean available) {
@@ -403,41 +485,52 @@ public final class MainActivity extends Activity {
         if (needsPermission()) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, UPDATE_REQUEST);
         else updates.start();
     }
+    private void section(String title, int gap) {
+        ui.add(body, ui.text(title, 14, ui.muted, true), gap);
+    }
     private void settings() {
-        if (PREVIEW) {
-            ui.add(body, ui.note("离线体验版与正式版分别保存记录，不会互相覆盖。测试时请只开启一个版本的连续记录。"), 0);
-        } else {
-            LinearLayout updatesCard = ui.card(body, 0);
-            ui.pad(updatesCard, 16, 3);
-            actionRow(updatesCard, "手动检查更新", ui.green, () -> updates.check(true));
-            ui.divider(updatesCard);
-            toggle(updatesCard, R.drawable.ic_update, "自动检查更新", "约每 12 小时检查 GitHub，有新版时提醒",
-                    UpdateJob.enabled(this), this::changeUpdates);
-        }
-        ui.add(body, ui.note("当前版本  " + BuildConfig.VERSION_NAME + (BuildConfig.DEBUG ? "  ·  调试版" : "")), 10);
-        controls(body, 18);
-        ui.add(body, ui.note("开启后可切换应用或锁屏，无需保留当前页面。可从通知栏停止。系统休眠或限制后台活动时仍可能漏采，重启手机后需重新开启。"), 12);
-        LinearLayout data = ui.card(body, 20);
+        settingsRunning = running();
+        section("记录与提醒", 0);
+        controls(body, 8);
+        ui.add(body, ui.note("可从通知栏停止记录。系统休眠或限制后台活动时可能漏采，重启手机后需重新开启。"), 8);
+        section("系统与权限", 18);
+        LinearLayout system = ui.card(body, 8);
+        ui.pad(system, 18, 4);
+        actionRow(system, "管理应用统计权限", ui.ink, usage::permission);
+        ui.divider(system);
+        actionRow(system, "系统通知设置", ui.ink, this::notificationSettings);
+        ui.divider(system);
+        actionRow(system, "电池日记自身耗电", ui.ink, usage::validation);
+        section("本机数据", 18);
+        LinearLayout data = ui.card(body, 8);
         ui.pad(data, 18, 6);
-        actionRow(data, "管理应用统计权限", ui.ink, usage::permission);
-        ui.divider(data);
-        actionRow(data, "电池日记自身耗电", ui.ink, usage::validation);
-        ui.divider(data);
-        actionRow(data, "系统通知设置", ui.ink, this::notificationSettings);
-        ui.divider(data);
         actionRow(data, "导出与备份", ui.green, files::menu);
         ui.divider(data);
         actionRow(data, "清空电池日记", ui.danger, () -> new AlertDialog.Builder(this)
                 .setTitle("清空所有记录？").setMessage("将停止连续记录，并永久清除趋势、充放电日记、亮屏时间、应用使用记录、采样诊断和容量估算样本。设置会保留。")
                 .setNegativeButton("取消", null).setPositiveButton("停止并清空", (d, i) -> {
                     clearHistory(this);
+                    offsets = new int[TITLES.length];
+                    limit = 30;
+                    usage = new UsagePage(this, ui, null);
                     navigate(0);
                 }).show());
-        ui.add(body, ui.note("日记默认仅在本机保留约 30 天。手动导出的文件需自行保管和删除。"
-                + (PREVIEW ? "体验版不联网。" : "检查更新和下载时会连接 GitHub，不上传电池或应用数据。")), 12);
-        ui.add(body, ui.text("读数说明", 18, ui.ink, true), 24);
-        ui.add(body, ui.note("功率是电池端净电流绝对值与电压的乘积，不等于充电器输出。不同机型的电流方向和精度可能不同，缺少读数时显示“—”。"), 10);
-        ui.add(body, ui.note("连续放电至少 10 分钟且电量下降至少 2 个百分点后，根据最近最多 3 小时的耗电速度估算续航。两次采样间隔超过 15 分钟时分段。"), 10);
+        ui.add(body, ui.note("日记只在本机保留约 30 天。导出的文件需自行保管和删除。"), 8);
+        section("关于电池日记", 18);
+        LinearLayout about = ui.card(body, 8);
+        ui.pad(about, 16, 3);
+        if (!PREVIEW) {
+            toggle(about, R.drawable.ic_update, "自动检查更新", "约每 12 小时检查 GitHub，有新版时提醒",
+                    UpdateJob.enabled(this), this::changeUpdates);
+            ui.divider(about);
+        }
+        actionRow(about, "读数说明", ui.ink, () -> new AlertDialog.Builder(this).setTitle("读数说明")
+                .setMessage("净功率\n电池端净电流绝对值与电压的乘积，不等于充电器输出。不同机型的电流方向和精度可能不同，缺少读数时显示“—”。"
+                        + "\n\n续航估算\n连续放电至少 10 分钟且电量下降至少 2 个百分点后，根据最近最多 3 小时的耗电速度估算续航。两次采样间隔超过 15 分钟时分段。")
+                .setPositiveButton("关闭", null).show());
+        ui.add(body, ui.note("当前版本  " + BuildConfig.VERSION_NAME + (BuildConfig.DEBUG ? "  ·  调试版" : "")), 10);
+        ui.add(body, ui.note(PREVIEW ? "离线体验版与正式版分别保存记录，测试时请只开启一个版本的连续记录。"
+                : "检查更新和下载时会连接 GitHub，不上传电池或应用数据。"), 6);
     }
     void actionRow(LinearLayout box, String title, int color, Runnable click) {
         LinearLayout row = ui.row();

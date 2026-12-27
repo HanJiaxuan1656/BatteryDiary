@@ -23,6 +23,55 @@ public class ReportTest {
     private Sample point(long t, int level, int screen, int plug, boolean boundary) {
         return new Sample(t,level,plug,300,3900,0,0,boundary,screen);
     }
+    @Test public void rankingUsesOnlyMeasuredUnpluggedTimeAndPreservesDailyLeader() {
+        UsageReport report = UsageReport.summary(DAY_RANGE, Collections.emptyList());
+        App most = new App("耗电最多"), fast = new App("最快"), tie = new App("并列"), flat = new App("零掉电");
+        App shortRun = new App("不足十分钟"), plugged = new App("仅充电"), recovered = new App("仅补录");
+        most.add(0,30*MINUTE,false,4,0,0,false);
+        fast.add(0,5*MINUTE,false,1,0,0,false);
+        fast.add(7*MINUTE,12*MINUTE,false,1,0,0,false);
+        fast.add(12*MINUTE,22*MINUTE,true,0,0,0,false);
+        fast.add(22*MINUTE,32*MINUTE,false,0,0,0,true);
+        tie.add(0,10*MINUTE,false,2,0,0,false);
+        flat.add(0,10*MINUTE,false,0,0,0,false);
+        shortRun.add(0,10*MINUTE-1,false,3,0,0,false);
+        plugged.add(0,2*HOUR,true,0,0,0,false);
+        recovered.add(0,HOUR,false,0,0,0,true);
+        List<App> original = Arrays.asList(most,shortRun,fast,tie,plugged,recovered,flat);
+        report.apps.addAll(original);
+        assertEquals(12,fast.dischargeRate(),.0001);
+        assertEquals(0,flat.dischargeRate(),0);
+        for (App app : Arrays.asList(shortRun,plugged,recovered)) assertTrue(Double.isNaN(app.dischargeRate()));
+        assertEquals(Arrays.asList(fast,tie,most,flat,shortRun,plugged,recovered),report.ranked(Ranking.RATE));
+        assertEquals(Arrays.asList(plugged,recovered,most,fast,tie,flat,shortRun),report.ranked(Ranking.TIME));
+        assertEquals(original,report.ranked(Ranking.DROP));
+        assertEquals(original,report.apps);
+        assertSame(most,new DailyReport(report,Collections.emptyList()).leadingApp);
+        assertEquals(2,fast.groups.size());
+        assertEquals(3,fast.groups.get(0).parts.size());
+    }
+
+    @Test public void trendZoomClampsToDataAndRestoresOnlyAnOverlappingSelection() {
+        List<Sample> samples = Arrays.asList(point(START+HOUR,80,Sample.OFF,0,false),
+                point(START-2*HOUR,75,Sample.OFF,1,true)); // 回拨时间也要按时间极值确定视窗。
+        TrendWindow all = new TrendWindow(samples,START-3*HOUR,START+2*HOUR,0,0);
+        assertTrue(all.full());
+        assertTrue(all.start < START-2*HOUR && all.end > START+HOUR);
+        TrendWindow left = all.zoom(true,all.start);
+        assertEquals(all.start,left.from);
+        assertEquals(all.start,left.move(-1).from);
+        assertTrue(left.move(1).from > left.from);
+        TrendWindow right = all.zoom(true,all.end);
+        for (int i=0;i<10;i++) right = right.zoom(true,all.end);
+        assertEquals(15*MINUTE,right.to-right.from);
+        assertEquals(all.end,right.move(1).to);
+        assertTrue(right.reset().full());
+        assertTrue(left.zoom(false,START).full());
+        TrendWindow shifted = new TrendWindow(samples,START-2*HOUR,START+3*HOUR,left.from,left.to);
+        assertEquals(START-2*HOUR,shifted.from);
+        assertEquals(left.to-left.from,shifted.to-shifted.from);
+        assertTrue(new TrendWindow(samples,START-3*HOUR,START+2*HOUR,START-7*HOUR,START-6*HOUR).full());
+    }
     private void night(List<Sample> rows, int ago, int drop) {
         long start = DAY_RANGE.night(ago).from;
         for (int i=0; i<=32; i++) rows.add(point(start+i*15*MINUTE,90-drop*i/32,Sample.OFF,0,i==0));
@@ -56,6 +105,44 @@ public class ReportTest {
         assertEquals(Status.USUAL,standby(20,16,16,16).status); // 只多 25%。
         assertEquals(Status.ELEVATED,standby(12,8,8,8).status); // 正好多 0.5 且为 1.5 倍。
         assertEquals(Status.ELEVATED,standby(4,0,0,0).status);
+    }
+
+    @Test public void fastNightWindowsMatchFullScanForCrossingGapsPlateausAndClockChanges() {
+        Range[] windows = new Range[8];
+        for (int i=0; i<windows.length; i++) windows[i] = DAY_RANGE.night(i);
+        List<Sample> rows = new ArrayList<>();
+        long first = windows[7].from, last = windows[0].to;
+        for (long time=first-7*MINUTE; time<=last+12*MINUTE; time+=13*MINUTE) {
+            // 整个窗口没有采样，但两侧属于同一次记录，仍应识别贯穿一整晚的中断。
+            if (time>=windows[3].from && time<=windows[3].to) continue;
+            rows.add(point(time,90-(rows.size()/3)%60,Sample.OFF,0,rows.isEmpty()));
+        }
+        for (int pass=0; pass<2; pass++) {
+            UsageReport[] batch = UsageReport.summaries(windows, rows);
+            assertEquals(8*HOUR,batch[3].interruptedTime);
+            for (int i=0; i<windows.length; i++) {
+                UsageReport full = UsageReport.summary(windows[i],rows);
+                assertEquals(full.total.offBattery,batch[i].total.offBattery);
+                assertEquals(full.total.offDrop,batch[i].total.offDrop,0);
+                assertEquals(full.interruptedTime,batch[i].interruptedTime);
+                assertEquals(full.delayedTime,batch[i].delayedTime);
+                assertEquals(full.lastSample,batch[i].lastSample);
+                assertSame(full.longestFrom,batch[i].longestFrom);
+            }
+            Collections.swap(rows, 7, 12); // 模拟用户回拨时钟，不能强行对原始数据排序。
+        }
+    }
+
+    @Test public void cancelledPageReadsDoNotRunAndCompletedReadsAreNotRepeated() {
+        int[] calls = {0};
+        Journal.PageRead discarded = new Journal.PageRead(() -> calls[0]++);
+        discarded.cancel();
+        discarded.run();
+        assertEquals(0,calls[0]);
+        Journal.PageRead selected = new Journal.PageRead(() -> calls[0]++);
+        selected.run();
+        selected.run();
+        assertEquals(1,calls[0]);
     }
 
     @Test public void overnightDoesNotCountPluggedLockedOrInterruptedHours() {
