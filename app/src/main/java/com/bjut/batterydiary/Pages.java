@@ -115,7 +115,7 @@ final class Pages {
             level.setText(app.getString(R.string.level_percent, s.level));
             dial.setLevel(s.level);
             long left = remainingTime(latest, s);
-            if (s.plugged()) estimate.setText(Battery.sourceName(s.source));
+            if (s.plugged()) estimate.setText(battery.chargingHint(app, latest));
             else if (left >= 0) estimate.setText(app.getString(R.string.remaining_time, duration(left)));
             else estimate.setText(running ? "正在收集续航数据" : "尚未开启连续记录");
             temp.setText(decimal(s.celsius(), 1, "°C"));
@@ -188,9 +188,32 @@ final class Pages {
         if (metric == Metric.POWER) ui.add(body, ui.note("功率取电池端净功率的绝对值，充电和放电均显示为正数。"), 12);
     }
 
+    private void cycleSummary() {
+        ChargeAnalysis.Cycle cycle = ChargeAnalysis.latestCycle(rows);
+        if (cycle == null) {
+            if (!rows.isEmpty()) ui.add(body, ui.note("记录到充电和拔线后，这里会显示本轮用电。"), 12);
+            return;
+        }
+        LinearLayout card = ui.card(body, 12);
+        heading(card, cycle.fromFull ? "上次充满后" : "最近一次充电后");
+        ui.add(card, ui.note(date(cycle.start.time, "M/d HH:mm") + " 拔线 " + cycle.start.level + "%  ·  截至 "
+                + date(cycle.end.time, "M/d HH:mm")), 5);
+        LinearLayout metrics = ui.row();
+        ui.metric(metrics, "未接电时长").setText(time(cycle.onBattery));
+        ui.metric(metrics, "解锁亮屏").setText(cycle.unknownScreen > 0 ? "—" : time(cycle.unlocked));
+        ui.metric(metrics, "累计掉电").setText(cycle.onBattery > 0 ? pct(cycle.drop) : "—");
+        ui.add(card, metrics, 10);
+        if (cycle.plugged > 0) {
+            ui.add(card, ui.note("仅统计未接电时段，期间接电 " + time(cycle.plugged) + "，补电不抵扣掉电。"), 8);
+        }
+        if (cycle.missing > 0) ui.add(card, ui.note("停录或采样中断 " + time(cycle.missing) + "，仅统计有记录的时段。"), 6);
+        if (cycle.unknownScreen > 0) ui.add(card, ui.note("部分记录缺少屏幕状态，无法统计亮屏时长。"), 6);
+    }
+
     void diary() {
         ui.add(body, ui.segment(new String[]{"全部", "接电", "放电"}, app.filter,
                 i -> { app.filter = i; app.limit = 30; app.reload(true); }), 0);
+        if (app.filter != 1) cycleSummary();
         List<Session> history = sessions(rows, running, now);
         int count = 0;
         String previous = "";
@@ -249,12 +272,22 @@ final class Pages {
         ui.pair(box, "电量变化", s.first.level + "% → " + s.last.level + "%");
         if (s.first.plugged()) {
             ui.pair(box, "起始电源", Battery.sourceName(s.first.source));
+            double average = ChargeAnalysis.average(s);
+            if (Double.isFinite(average)) ui.pair(box, "平均净增速", Metric.SPEED.format(average));
             if (Double.isFinite(s.fullCapacity())) ui.pair(box, "本段估算满充容量", decimal(s.fullCapacity(), 0, " mAh"));
         } else {
             ui.pair(box, "每小时平均耗电", decimal(s.dischargeRate(), 1, "%"));
         }
         if (s.samples.size() >= 2) {
             chart(box, new TrendChart(app, s.samples, Metric.LEVEL, s.first.time, s.last.time, true), 174);
+            if (s.first.plugged()) {
+                TrendChart speed = new TrendChart(app, s.samples, Metric.SPEED, s.first.time, s.last.time, true);
+                if (speed.count > 0) {
+                    ui.add(box, ui.text("充电速度", 16, ui.ink, true), 14);
+                    chart(box, speed, 164);
+                    ui.add(box, ui.note("按同一电源近 3–5 分钟的电量变化计算。负值表示接电时仍在掉电。拖动曲线查看各时刻的净增速。"), 6);
+                } else ui.add(box, ui.note("同一电源下需有相隔 3–5 分钟的采样，才能显示充电速度。"), 10);
+            }
         } else ui.add(box, ui.note("本段只有一次采样，暂时无法绘制曲线。"), 8);
         double peakTemp = Double.NEGATIVE_INFINITY, peakPower = Double.NEGATIVE_INFINITY;
         for (Sample p : s.samples) {

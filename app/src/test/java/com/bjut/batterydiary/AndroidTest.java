@@ -162,6 +162,81 @@ public class AndroidTest {
         shadowOf(app.getSystemService(BatteryManager.class)).setLongProperty(BATTERY_PROPERTY_CURRENT_NOW, Long.MIN_VALUE);
         assertTrue(Double.isNaN(Battery.from(app, reading(50,0), false).value.watts()));
     }
+    @Test public void chargingHintPrefersSystemAndNeverPredictsWhenPausedOrFull() throws Exception {
+        BatteryManager bm = app.getSystemService(BatteryManager.class);
+        Intent plugged = reading(35, 1);
+        Battery current = Battery.from(app, plugged, false);
+        long end = current.value.time;
+        Analysis.Session recent = new Analysis.Session(java.util.Arrays.asList(
+                new Sample(end-5*min,30,1,300,3900,0,0,true),
+                new Sample(end-3*min,32,1,300,3900,0,0,false),current.value),true);
+        shadowOf(bm).setChargeTimeRemaining(-1);
+        assertTrue(current.chargingHint(app,recent).contains("1 小时 5 分"));
+        assertEquals("交流电源",current.chargingHint(app,null));
+        shadowOf(bm).setChargeTimeRemaining(23*min);
+        assertTrue(current.chargingHint(app,recent).contains("系统预计 23 分钟"));
+        for (Intent state : new Intent[]{reading(35,1).putExtra(EXTRA_STATUS,BATTERY_STATUS_NOT_CHARGING),
+                reading(35,1).putExtra(EXTRA_STATUS,BATTERY_STATUS_FULL),reading(100,1)}) {
+            assertEquals("交流电源",Battery.from(app,state,false).chargingHint(app,recent));
+        }
+        app.sendStickyBroadcast(plugged);
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        shows("系统预计 23 分钟后充满");
+        draw("charging-estimate");
+        assertTrue(read().isEmpty());
+    }
+    @Test public void diaryShowsFullCycleAndInteractiveSpeedChartWithoutChargeCounter() throws Exception {
+        long t = yesterday().from + 10*Analysis.HOUR;
+        for (int n = 0; n <= 20; n++) {
+            int level = n < 10 ? 70 + 2*n : 90 + n-10;
+            journal.add(new Sample(t+n*min,level,1,310,3980,Sample.NA,Sample.NA,n==0,Sample.OFF));
+        }
+        journal.add(videoSample(t+21*min,100,false));
+        journal.add(videoSample(t+32*min,97,false));
+        assertEquals(23,read().size());
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("日记"); shows("上次充满后"); shows("3.0%"); shows("11 分钟");
+        draw("cycle-summary");
+        click("接电"); await(() -> find(content(), "上次充满后") == null);
+        click("接电  70% → 100%");
+        AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
+        View dialog = details.getWindow().getDecorView();
+        assertNotNull(find(dialog, "1.50%/分"));
+        View title = find(dialog, "充电速度", true);
+        assertNotNull(title);
+        LinearLayout body = (LinearLayout) title.getParent();
+        TrendChart speed = (TrendChart) body.getChildAt(body.indexOfChild(title)+1);
+        assertEquals(18,speed.count);
+        assertEquals(1,speed.min,.001);
+        assertEquals(2,speed.max,.001);
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(100));
+        assertTrue(speed.onTouchEvent(MotionEvent.obtain(0,0,MotionEvent.ACTION_DOWN,0,10,0)));
+        assertTrue(speed.onTouchEvent(MotionEvent.obtain(0,1,MotionEvent.ACTION_UP,speed.getWidth(),10,0)));
+        draw("charge-details",dialog);
+        details.dismiss();
+    }
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-night-xhdpi")
+    public void protectedChargeCycleShowsPartialLabelAndExcludesUnknownTime() throws Exception {
+        long t = yesterday().from + 10*Analysis.HOUR;
+        journal.add(new Sample(t,70,1,310,3980,0,0,true,Sample.OFF));
+        journal.add(new Sample(t+8*min,80,1,310,3980,0,0,false,Sample.OFF));
+        journal.add(videoSample(t+9*min,80,false));
+        journal.add(videoSample(t+15*min,79,false));
+        journal.add(videoSample(t+45*min,72,false));
+        read();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("日记"); shows("最近一次充电后"); shows("拔线 80%"); shows("1.0%");
+        shows("停录或采样中断 30 分钟");
+        assertNull(find(content(),"上次充满后"));
+        draw("cycle-compact");
+        click("接电  70% → 80%");
+        AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
+        View dialog = details.getWindow().getDecorView();
+        assertNotNull(find(dialog,"1.25%/分"));
+        assertNotNull(find(dialog,"相隔 3–5 分钟"));
+        assertNull(find(dialog,"充电速度",true));
+        details.dismiss();
+    }
     @Test public void widgetUpdatesWithoutRecordingAndOpensOverview() throws Exception {
         org.robolectric.shadows.ShadowAppWidgetManager widgets = shadowOf(AppWidgetManager.getInstance(app));
         int id = widgets.createWidget(BatteryWidget.class, R.layout.battery_widget);
