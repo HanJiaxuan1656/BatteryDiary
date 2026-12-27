@@ -88,18 +88,24 @@ final class Battery {
     }
 
     // 仅概览正在显示、系统报告正在充电时查询。没有可靠结果时再用本段电量估算。
-    String chargingHint(Context app, Analysis.Session latest) {
-        String source = sourceName(value.source);
-        if (!value.plugged() || value.level >= 100 || status != BATTERY_STATUS_CHARGING) return source;
+    ChargeAnalysis.Forecast chargingForecast(Context app, Analysis.Session latest) {
+        if (!value.plugged() || value.level >= 100 || status != BATTERY_STATUS_CHARGING) {
+            return ChargeAnalysis.Forecast.UNAVAILABLE;
+        }
         if (Build.VERSION.SDK_INT >= 28) {
             try {
                 BatteryManager manager = app.getSystemService(BatteryManager.class);
                 long ms = manager == null ? -1 : manager.computeChargeTimeRemaining();
-                if (ms > 0 && ms <= Analysis.DAY) return "系统预计 " + Ui.duration(ms) + "后充满";
+                if (ms > 0 && ms <= Analysis.DAY) return new ChargeAnalysis.Forecast(ms, 0, 0);
             } catch (RuntimeException unsupported) { /* 部分系统没有实现该接口。 */ }
         }
-        long ms = ChargeAnalysis.timeToFull(latest, value);
-        if (ms <= 0) return source;
+        return ChargeAnalysis.forecast(latest, value);
+    }
+
+    String chargingHint(ChargeAnalysis.Forecast forecast) {
+        long ms = forecast.remaining;
+        if (ms <= 0) return sourceName(value.source);
+        if (forecast.system()) return "系统预计 " + Ui.duration(ms) + "后充满";
         return "按近期速度，" + (ms < Analysis.MINUTE ? "不足 1 分钟" : "约 " + Ui.duration(ms)) + "后充满";
     }
 

@@ -240,6 +240,10 @@ public class AnalysisTest {
         assertEquals(0,c.spread,0);
         assertEquals(Capacity.Confidence.CONSISTENT,c.confidence);
     }
+    private long remainingTime(Session session, Sample live) {
+        RuntimeForecast.Evidence selected = new RuntimeForecast(session).primary(live);
+        return selected == null ? -1 : selected.remaining(live.level);
+    }
     @Test public void predictsOnlyWithMeaningfulRecentDischarge() {
         Sample a = point(0, 90, 0, 0), b = point(12, 87, 0, 0);
         Session s = new Session(Arrays.asList(a, b), true);

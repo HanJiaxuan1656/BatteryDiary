@@ -343,8 +343,10 @@ final class Journal extends SQLiteOpenHelper {
     }
     // Home only needs stored recovery times, never app names or a new system query.
     PageRead overview(long window, Consumer<Overview> callback) {
-        UsageReport.Range day = new UsageReport.Range(null, UsageReport.DAY, System.currentTimeMillis(), ZoneId.systemDefault());
-        long from = Math.min(day.to - window, day.lastNight().from);
+        UsageReport.Range day = new UsageReport.Range(null, UsageReport.DAY, System.currentTimeMillis(),
+                ZoneId.systemDefault(), NightSettings.read(applicationContext));
+        // 自定义时段可能从凌晨或白天开始，不能因此少取今天零点后的读数。
+        long from = Math.min(day.to - window, Math.min(day.from, day.lastNight().from));
         return query(db -> {
             List<Sample> rows = reportReadings(db, from, day.to);
             // 补录只会落在采样缺口内。正常连续记录时不必每次刷新都去读前台应用表。
@@ -447,9 +449,9 @@ final class Journal extends SQLiteOpenHelper {
                 SQLiteDatabase db = open();
                 capture.flush(db);
                 // One snapshot for both periods. Only query application names and spans for the selection.
-                // 日报的第 7 个对照夜从前一日 23 点开始；周报只多取上一周的电池读数。
+                // 既要覆盖最早的对照夜，也要完整覆盖前七个自然日，不能用凌晨的起点截断日报基线。
                 UsageReport.Range prior = range.weekBeforeSelection();
-                long start = range.daily ? range.night(StandbyReport.HISTORY).from
+                long start = range.daily ? Math.min(range.night(StandbyReport.HISTORY).from, range.previousWeek().from)
                         : prior != null ? prior.from : range.from;
                 List<Sample> rows = reportReadings(db, start, range.to);
                 UsageReport report = new UsageReport(range, rows, spans(db, range, false));

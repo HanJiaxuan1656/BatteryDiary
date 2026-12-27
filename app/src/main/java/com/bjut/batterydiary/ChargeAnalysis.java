@@ -86,11 +86,24 @@ final class ChargeAnalysis {
                 ? s.change() * (double) MINUTE / s.duration() : Double.NaN;
     }
 
+    /** 系统只返回时间；本地估算额外保留实际观察时长和涨幅，供概览解释同一个结果。 */
+    static final class Forecast {
+        static final Forecast UNAVAILABLE = new Forecast(-1, 0, 0);
+        final long remaining, observed;
+        final int gain;
+        Forecast(long remaining, long observed, int gain) {
+            this.remaining = remaining;
+            this.observed = observed;
+            this.gain = gain;
+        }
+        boolean system() { return remaining > 0 && observed == 0; }
+    }
+
     /** 仅在系统未给出剩余时间时使用。调用方还需确认此刻系统报告正在充电。 */
-    static long timeToFull(Session s, Sample live) {
+    static Forecast forecast(Session s, Sample live) {
         if (s == null || !s.running || !live.plugged() || live.level >= 100
                 || live.source != s.last.source || live.level != s.last.level
-                || live.time < s.last.time || live.time - s.last.time >= DELAYED) return -1;
+                || live.time < s.last.time || live.time - s.last.time >= DELAYED) return Forecast.UNAVAILABLE;
         int last = s.samples.size() - 1, first = last;
         long lastGain = -1;
         // 最多使用当前电源最近 15 分钟。降电、长间隔或换电源后重新积累证据。
@@ -103,8 +116,8 @@ final class ChargeAnalysis {
         Sample start = s.samples.get(first);
         long ms = s.last.time - start.time;
         int gain = s.last.level - start.level;
-        if (last-first < 2 || ms < 5 * MINUTE || gain < 2 || live.time - lastGain >= 5 * MINUTE) return -1;
+        if (last-first < 2 || ms < 5 * MINUTE || gain < 2 || live.time - lastGain >= 5 * MINUTE) return Forecast.UNAVAILABLE;
         long estimate = Math.round(ms * (100d - live.level) / gain);
-        return estimate > 0 && estimate <= DAY ? estimate : -1;
+        return estimate > 0 && estimate <= DAY ? new Forecast(estimate, ms, gain) : Forecast.UNAVAILABLE;
     }
 }

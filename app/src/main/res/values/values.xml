@@ -20,6 +20,7 @@
     <bool name="updates_enabled">true</bool>
     <string name="level_percent">%1$d%%</string>
     <string name="remaining_time">约可用 %1$s</string>
+    <string name="clock_action">%1$s　›</string>
     <string name="sampling_status">%1$s　›</string>
     <style name="AppTheme" parent="AppBase"/>
     <style name="PlatformTheme" parent="android:style/Theme.Material.Light.NoActionBar"/>

@@ -384,6 +384,7 @@ public final class MainActivity extends Activity {
     }
 
     void backgroundSettings() { navigate(BACKGROUND); }
+    void editNight() { new NightSettings(ui).show(() -> reload(false)); }
     void samplingDiagnostics() { new BackgroundGuide(this, ui).diagnostics(page != BACKGROUND); }
     String samplingSnapshot() { return new BackgroundGuide(this, ui).snapshot(); }
     void exportDiagnostics() { files.exportDiagnostics(); }
@@ -403,6 +404,13 @@ public final class MainActivity extends Activity {
         if (page == SETTINGS) {
             ui.divider(box);
             actionRow(box, "充电提醒阈值", ui.green, this::chooseTarget);
+            ui.divider(box);
+            LinearLayout night = ui.row();
+            ui.pad(night, 0, 14);
+            ui.weight(night, ui.text("夜间待机时段", 15, ui.green, true));
+            night.addView(ui.text(NightSettings.read(this).label() + "  ›", 14, ui.muted, false));
+            ui.action(night, 0, 10, this::editNight);
+            ui.add(box, night, 0);
             ui.divider(box);
             boolean enhanced = preferences.getBoolean(CHARGE_GUARD_KEY, false);
             toggle(box, R.drawable.ic_charge, "充电时加强采样", "连续记录且正在充电时，允许唤醒处理器补采，可能增加耗电",
@@ -526,7 +534,8 @@ public final class MainActivity extends Activity {
         }
         actionRow(about, "读数说明", ui.ink, () -> new AlertDialog.Builder(this).setTitle("读数说明")
                 .setMessage("净功率\n电池端净电流绝对值与电压的乘积，不等于充电器输出。不同机型的电流方向和精度可能不同，缺少读数时显示“—”。"
-                        + "\n\n续航估算\n连续放电至少 10 分钟且电量下降至少 2 个百分点后，根据最近最多 3 小时的耗电速度估算续航。两次采样间隔超过 15 分钟时分段。")
+                        + "\n\n续航估算\n按当前场景估算，样本不足时参考近期混合用法。解锁亮屏和混合使用至少 10 分钟、息屏至少 1 小时，均需下降至少 2 个百分点。"
+                        + "只看本段放电最近最多 3 小时，不跨停录、超过 15 分钟的中断或电量回升。点概览的“预估依据”查看详情。")
                 .setPositiveButton("关闭", null).show());
         ui.add(body, ui.note("当前版本  " + BuildConfig.VERSION_NAME + (BuildConfig.DEBUG ? "  ·  调试版" : "")), 10);
         ui.add(body, ui.note(PREVIEW ? "离线体验版与正式版分别保存记录，测试时请只开启一个版本的连续记录。"

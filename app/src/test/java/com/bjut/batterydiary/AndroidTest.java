@@ -3,6 +3,7 @@ package com.bjut.batterydiary;
 import android.app.Application;
 import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.app.TimePickerDialog;
 import android.app.AppOpsManager;
 import android.app.KeyguardManager;
 import android.app.AlarmManager;
@@ -348,19 +349,149 @@ public class AndroidTest {
                 new Sample(end-5*min,30,1,300,3900,0,0,true),
                 new Sample(end-3*min,32,1,300,3900,0,0,false),current.value),true);
         shadowOf(bm).setChargeTimeRemaining(-1);
-        assertTrue(current.chargingHint(app,recent).contains("1 小时 5 分"));
-        assertEquals("交流电源",current.chargingHint(app,null));
+        assertTrue(current.chargingHint(current.chargingForecast(app,recent)).contains("1 小时 5 分"));
+        assertEquals("交流电源",current.chargingHint(current.chargingForecast(app,null)));
         shadowOf(bm).setChargeTimeRemaining(23*min);
-        assertTrue(current.chargingHint(app,recent).contains("系统预计 23 分钟"));
+        assertTrue(current.chargingHint(current.chargingForecast(app,recent)).contains("系统预计 23 分钟"));
         for (Intent state : new Intent[]{reading(35,1).putExtra(EXTRA_STATUS,BATTERY_STATUS_NOT_CHARGING),
                 reading(35,1).putExtra(EXTRA_STATUS,BATTERY_STATUS_FULL),reading(100,1)}) {
-            assertEquals("交流电源",Battery.from(app,state,false).chargingHint(app,recent));
+            Battery paused = Battery.from(app,state,false);
+            assertEquals("交流电源",paused.chargingHint(paused.chargingForecast(app,recent)));
         }
         app.sendStickyBroadcast(plugged);
         screen = Robolectric.buildActivity(MainActivity.class).setup();
         shows("系统预计 23 分钟后充满");
         draw("charging-estimate");
+        shadowOf(bm).setChargeTimeRemaining(45*min);
+        click("预估依据  ›");
+        AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
+        assertNotNull(find(details.getWindow().getDecorView(),"来自 Android 系统"));
+        assertNotNull(find(details.getWindow().getDecorView(),"23 分钟"));
+        details.dismiss();
         assertTrue(read().isEmpty());
+    }
+
+    @Test public void forecastOverviewUsesScreenScenarioAndExplainsTheSameSnapshot() throws Exception {
+        usageAccess(false);
+        shadowOf(app.getSystemService(PowerManager.class)).setIsInteractive(true);
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(),0,1);
+            read();
+            journal.clear();
+            long now = System.currentTimeMillis();
+            for (int i=0;i<=120;i++) {
+                int level = i < 90 ? 82-i/45 : 80-(i-90)/5;
+                journal.add(new Sample(now-(120-i)*min,level,0,310,3900,0,0,i==0,i<90 ? Sample.OFF : Sample.UNLOCKED));
+            }
+            read();
+            screen = Robolectric.buildActivity(MainActivity.class).setup();
+            shows("持续亮屏"); shows("约可用 6 小时 10 分");
+            draw("forecast");
+            click("预估依据  ›");
+            AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
+            View v = details.getWindow().getDecorView();
+            assertNotNull(find(v,"持续亮屏 · 当前"));
+            assertNotNull(find(v,"12.0%/h"));
+            assertNotNull(find(v,"约 55 小时 30 分"));
+            assertNotNull(find(v,"样本较多"));
+            assertNotNull(find(v,"计算示例"));
+            settleLayout(); draw("forecast-details",v);
+            details.dismiss();
+            app.sendStickyBroadcast(reading(74,1).putExtra(EXTRA_STATUS,BATTERY_STATUS_NOT_CHARGING));
+            shows("暂停充电");
+            assertNull(find(content(),"约可用"));
+            click("预估依据  ›");
+            details = ShadowAlertDialog.getLatestAlertDialog();
+            assertNotNull(find(details.getWindow().getDecorView(),"不估算充满时间"));
+            details.dismiss();
+        } finally { service.onDestroy(); }
+    }
+
+    private void setClock(AlertDialog editor, String name, int hour, int minute) {
+        View label = find(editor.getWindow().getDecorView(),name,true);
+        assertTrue(((View)label.getParent()).performClick());
+        TimePickerDialog clock = (TimePickerDialog) ShadowAlertDialog.getLatestAlertDialog();
+        clock.updateTime(hour,minute);
+        clock.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        settleLayout();
+    }
+
+    @Test public void customNightSavesBothClocksAndRecalculatesReportsWithoutTouchingReadings() throws Exception {
+        usageAccess(false);
+        long day = yesterday().from;
+        for (int i=7;i>=1;i-=3) {
+            long first = day-i*Analysis.DAY;
+            journal.add(videoSample(first,86,true));
+            journal.add(videoSample(first+15*min,83,false));
+        }
+        for (int i=0;i<=32;i++) journal.add(new Sample(day+i*15*min,95-i/4,0,310,3900,0,0,i==0,Sample.OFF));
+        int count = read().size();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        screen.get().navigate(4);
+        shows("23:00 – 07:00"); click("夜间待机时段");
+        AlertDialog editor = ShadowAlertDialog.getLatestAlertDialog();
+        setClock(editor,"开始时间",6,0);
+        assertFalse(editor.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled());
+        setClock(editor,"开始时间",2,0);
+        setClock(editor,"结束时间",8,0);
+        assertEquals("23:00 – 07:00",NightSettings.read(app).label());
+        assertTrue(editor.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled());
+        draw("night-editor",editor.getWindow().getDecorView());
+        editor.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        shows("02:00 – 08:00");
+        screen.recreate(); shows("02:00 – 08:00");
+        screen.get().onBackPressed();
+        click("分析"); shows("按日"); click("‹"); shows("02:00 – ");
+        shows("08:00  ·  覆盖 100.0%");
+        assertNotNull(find(content(),"6 小时",true));
+        assertNotNull(find(content(),"12.0%/h",true)); // 最早那个对照日零点的样本也应计入。
+        click("近 8 晚明细  ›");
+        AlertDialog history = ShadowAlertDialog.getLatestAlertDialog();
+        assertNotNull(find(history.getWindow().getDecorView(),"当天 02:00 至当天 08:00"));
+        history.getButton(AlertDialog.BUTTON_NEUTRAL).performClick();
+        settleLayout();
+        editor = ShadowAlertDialog.getLatestAlertDialog();
+        editor.getButton(AlertDialog.BUTTON_NEUTRAL).performClick();
+        assertNotNull(find(editor.getWindow().getDecorView(),"前一天 23:00"));
+        editor.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
+        assertEquals("02:00 – 08:00",NightSettings.read(app).label());
+        AtomicReference<Journal.Overview> home = new AtomicReference<>();
+        journal.overview(6*Analysis.HOUR,home::set);
+        await(() -> home.get()!=null);
+        assertEquals("02:00 – 08:00",home.get().night.range.schedule.label());
+        assertEquals(count,read().size());
+        screen.get().navigate(4); click("夜间待机时段");
+        editor = ShadowAlertDialog.getLatestAlertDialog();
+        editor.getButton(AlertDialog.BUTTON_NEUTRAL).performClick();
+        editor.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        shows("23:00 – 07:00");
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-night-xhdpi")
+    public void drainEvidenceSmallScreenLinksMeasuredAppAndKeepsStandbySeparate() throws Exception {
+        usageAccess(false);
+        fakeApp("test.reader","阅读器");
+        long start = yesterday().from+9*Analysis.HOUR;
+        for (int i=0;i<=9;i++) journal.add(new Sample(start+i*5*min,90-Math.min(i,3)*2-Math.max(0,i-3)/3,
+                0,310+i*5,3900,0,0,i==0,i<3 ? Sample.UNLOCKED : Sample.OFF));
+        read();
+        journal.getWritableDatabase().execSQL("INSERT INTO foreground VALUES(?,?,?,0)",new Object[]{start,start+14*min,"test.reader"});
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("分析"); shows("按日"); click("‹"); shows("掉电较快的时段");
+        shows("90% → 84%"); shows("84% → 82%");
+        click("查看线索  ›");
+        AlertDialog evidence = ShadowAlertDialog.getLatestAlertDialog();
+        View v = evidence.getWindow().getDecorView();
+        assertNotNull(find(v,"24.0%/h"));
+        assertNotNull(find(v,"4.0%/h"));
+        assertNotNull(find(v,"31.0°C → 32.5°C"));
+        assertNotNull(find(v,"“阅读器”使用最久，共 14 分钟"));
+        assertNotNull(find(v,"不能据此确定耗电原因"));
+        settleLayout(); draw("peak-details",v);
+        evidence.dismiss();
+        click("按周"); shows("按周");
+        assertNull(find(content(),"掉电较快的时段"));
     }
     @Test public void diaryShowsFullCycleAndInteractiveSpeedChartWithoutChargeCounter() throws Exception {
         long t = yesterday().from + 10*Analysis.HOUR;

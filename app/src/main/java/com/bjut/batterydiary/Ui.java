@@ -22,7 +22,7 @@ import static android.view.ViewGroup.LayoutParams.*;
 final class Ui {
     // The hero stays dark in either theme; other colors follow this Activity's resources.
     static final int PINE = 0xff103e37, LIME = 0xffc6f685, WHITE = 0xffffffff;
-    final int ink, green, muted, mint, paper, surface, line, danger;
+    final int ink, green, muted, mint, paper, surface, line, danger, heat;
     final Context context;
     Ui(Context context) {
         this.context = context;
@@ -34,6 +34,7 @@ final class Ui {
         surface = context.getColor(R.color.surface);
         line = context.getColor(R.color.line);
         danger = context.getColor(R.color.danger);
+        heat = context.getColor(R.color.heat);
     }
     int dp(float value) { return Math.round(value * context.getResources().getDisplayMetrics().density); }
     void pad(View v, int h, int vertical) { v.setPadding(dp(h), dp(vertical), dp(h), dp(vertical)); }

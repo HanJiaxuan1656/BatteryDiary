@@ -65,7 +65,9 @@ final class UsagePage {
             if (parentDate != null) out.putLong("reportDate", parentDate.toEpochDay());
         }
     }
-    Range range() { return new Range(selected, period, System.currentTimeMillis(), ZoneId.systemDefault()); }
+    Range range() {
+        return new Range(selected, period, System.currentTimeMillis(), ZoneId.systemDefault(), NightSettings.read(app));
+    }
     void openToday() {
         parentMode = DAY;
         selected = null;
@@ -277,8 +279,12 @@ final class UsagePage {
         Totals t = report.total;
         TextView ranking = report.apps.isEmpty() ? null : ui.text("", 18, ui.ink, true);
         hero(body, report, ranking);
-        if (daily != null && t.covered > 0) dailyCard(body, report, daily);
-        if (daily != null) new ReportCards(ui).standby(body, daily.standby);
+        if (daily != null) {
+            if (t.covered > 0) dailyCard(body, report, daily);
+            ReportCards cards = new ReportCards(ui);
+            if (!daily.peaks.isEmpty()) cards.peaks(body, daily);
+            cards.standby(body, daily.standby, app::editNight);
+        }
         if (weekly != null && (weekly.sampledDays > 0 || weekly.previousDays > 0)) {
             new ReportCards(ui).weekly(body, weekly, this::openDay);
         }

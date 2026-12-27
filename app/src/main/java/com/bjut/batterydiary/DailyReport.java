@@ -8,6 +8,7 @@ final class DailyReport {
     final double previousLit, previousOff;
     final UsageReport.App leadingApp;
     final StandbyReport standby;
+    final List<DrainPeak> peaks;
 
     DailyReport(UsageReport day, List<Sample> samples) {
         standby = new StandbyReport(day.range, samples);
@@ -30,6 +31,7 @@ final class DailyReport {
         }
         previousLit = litDays >= MIN_DAYS ? litDrop * Analysis.HOUR / litTime : Double.NaN;
         previousOff = offDays >= MIN_DAYS ? offDrop * Analysis.HOUR / offTime : Double.NaN;
+        peaks = DrainPeak.find(day, samples, previousLit, previousOff);
         UsageReport.App top = day.apps.isEmpty() ? null : day.apps.get(0);
         leadingApp = top != null && top.drop > 0 ? top : null;
     }

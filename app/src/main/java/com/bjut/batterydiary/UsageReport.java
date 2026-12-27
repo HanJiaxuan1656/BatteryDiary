@@ -3,7 +3,6 @@ package com.bjut.batterydiary;
 import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
@@ -19,13 +18,17 @@ final class UsageReport {
     static final int DAY = 0, WEEK = 1, MONTH = 2;
     static final int MERGE_MINUTES = 2;
     static final class Range {
-        static final LocalTime NIGHT_START = LocalTime.of(23, 0), NIGHT_END = LocalTime.of(7, 0);
+        final NightWindow schedule;
         final ZoneId zone;
         final LocalDate first, last;
         final boolean clipped, daily, weekly;
         private final boolean previousWeekAvailable;
         final long from, to;
         Range(LocalDate selected, int period, long now, ZoneId zone) {
+            this(selected, period, now, zone, NightWindow.DEFAULT);
+        }
+        Range(LocalDate selected, int period, long now, ZoneId zone, NightWindow schedule) {
+            this.schedule = schedule;
             this.zone = zone;
             daily = period == DAY;
             weekly = period == WEEK;
@@ -47,8 +50,9 @@ final class UsageReport {
             from = midnight(first);
             to = Math.min(now, midnight(last.plusDays(1)));
         }
-        private Range(long from, long to, ZoneId zone) {
-            this.zone = zone;
+        private Range(long from, long to, Range parent) {
+            zone = parent.zone;
+            schedule = parent.schedule;
             this.from = from;
             this.to = to;
             first = day(from);
@@ -58,26 +62,31 @@ final class UsageReport {
         }
         // Derive both windows from one snapshot so midnight or a DST shift cannot skew them.
         Range recentDays(int count) {
-            return new Range(midnight(last.minusDays(count-1)), to, zone);
+            return new Range(midnight(last.minusDays(count-1)), to, this);
         }
         Range previousWeek() {
-            return new Range(midnight(first.minusDays(7)), from, zone);
+            return new Range(midnight(first.minusDays(7)), from, this);
         }
         // 不能减固定的 168 小时：跨夏令时时上周的同一钟点可能相差 167 或 169 小时。
         // 正在进行的一周只和上周相同星期、相同时刻之前的记录比，不补齐未来几天。
         Range weekBeforeSelection() {
             if (!previousWeekAvailable) return null;
             long end = Instant.ofEpochMilli(to).atZone(zone).minusWeeks(1).toInstant().toEpochMilli();
-            return new Range(midnight(first.minusWeeks(1)), end, zone);
+            return new Range(midnight(first.minusWeeks(1)), end, this);
         }
         Range lastNight() { return night(0); }
+        long nightStart(int daysAgo) {
+            // 以结束日归档：02:00–08:00 从当天开始，23:00–07:00 才需要向前取一天。
+            LocalDate date = last.minusDays(daysAgo + (schedule.overnight() ? 1 : 0));
+            return date.atTime(schedule.start).atZone(zone).toInstant().toEpochMilli();
+        }
         long nightEnd(int daysAgo) {
-            return last.minusDays(daysAgo).atTime(NIGHT_END).atZone(zone).toInstant().toEpochMilli();
+            return last.minusDays(daysAgo).atTime(schedule.end).atZone(zone).toInstant().toEpochMilli();
         }
         Range night(int daysAgo) {
-            LocalDate morning = last.minusDays(daysAgo);
-            long start = morning.minusDays(1).atTime(NIGHT_START).atZone(zone).toInstant().toEpochMilli();
-            return new Range(start, Math.min(to, nightEnd(daysAgo)), zone);
+            // 今天的时段可能还没开始，此时返回空区间，不读取未来样本。
+            long end = Math.min(to, nightEnd(daysAgo));
+            return new Range(Math.min(end, nightStart(daysAgo)), end, this);
         }
         LocalDate day(long time) { return Instant.ofEpochMilli(time).atZone(zone).toLocalDate(); }
         long midnight(LocalDate date) { return date.atStartOfDay(zone).toInstant().toEpochMilli(); }

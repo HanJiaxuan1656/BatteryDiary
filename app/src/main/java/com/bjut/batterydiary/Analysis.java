@@ -192,17 +192,6 @@ final class Analysis {
         }
     }
 
-    static long remainingTime(Session latest, Sample live) {
-        if (latest == null || !latest.running || live.plugged() || latest.first.plugged()) return -1;
-        // Bound the estimate to recent use instead of averaging in yesterday's idle time.
-        int start = 0;
-        while (start < latest.samples.size() - 1
-                && latest.samples.get(start).time < latest.last.time - 3 * HOUR) start++;
-        Session recent = new Session(latest.samples.subList(start, latest.samples.size()), true);
-        double rate = recent.dischargeRate();
-        return Double.isFinite(rate) ? Math.round(live.level * HOUR / rate) : -1;
-    }
-
     /** Once per plug-in, even if the level drops or the user edits the target. */
     static final class Alert {
         private boolean sent;

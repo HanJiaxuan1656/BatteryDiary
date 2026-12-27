@@ -55,7 +55,6 @@ final class Pages {
 
     void overview(UsageReport today, UsageReport night, Runnable openToday) {
         LinearLayout hero = ui.card(body, 0);
-        hero.setBackground(ui.shape(PINE, 26));
         ui.pad(hero, 20, 20);
         LinearLayout first = ui.row();
         LinearLayout lead = ui.column();
@@ -64,8 +63,9 @@ final class Pages {
         TextView level = ui.number(60, WHITE);
         level.setLetterSpacing(-.045f);
         lead.addView(level, MATCH_PARENT, ui.dp(80));
-        TextView estimate = ui.text("", 16, WHITE, true);
-        ui.add(lead, estimate, 2);
+        List<Session> historyRows = sessions(rows, running, now);
+        Session latest = historyRows.isEmpty() ? null : historyRows.get(0);
+        ForecastView forecast = new ForecastView(ui, hero, lead, status, latest, running);
         ui.weight(first, lead);
         ChargeDial dial = new ChargeDial(app);
         int dialSize = Math.min(ui.dp(134), Math.round(app.getResources().getDisplayMetrics().widthPixels * .33f));
@@ -116,25 +116,18 @@ final class Pages {
         } else {
             chart(history, new TrendChart(app, rows, Metric.LEVEL, now-6*HOUR, now, false), 142);
         }
-        List<Session> historyRows = sessions(rows, running, now);
-        Session latest = historyRows.isEmpty() ? null : historyRows.get(0);
         live = battery -> {
             lastReading = battery;
+            forecast.display(battery);
             if (app.readingsOpen) showReadings(extra, battery);
             if (battery == null) {
-                update(status, "暂时无法读取电池"); update(level, "—"); dial.setLevel(-1);
-                update(estimate, "请稍后再试");
+                update(level, "—"); dial.setLevel(-1);
                 for (TextView t : new TextView[]{temp,volts,watts}) update(t, "—");
                 return;
             }
             Sample s = battery.value;
-            update(status, battery.state());
             update(level, app.getString(R.string.level_percent, s.level));
             dial.setLevel(s.level);
-            long left = remainingTime(latest, s);
-            if (s.plugged()) update(estimate, battery.chargingHint(app, latest));
-            else if (left >= 0) update(estimate, app.getString(R.string.remaining_time, duration(left)));
-            else update(estimate, running ? "正在收集续航数据" : "尚未开启连续记录");
             update(temp, decimal(s.celsius(), 1, "°C"));
             update(volts, s.millivolts == Sample.NA ? "—" : decimal(s.millivolts/1000d, 2, " V"));
             update(watts, decimal(s.watts(), 2, " W"));
@@ -183,7 +176,8 @@ final class Pages {
         ui.divider(card, 10);
         String period = date(night.range.from, "HH:mm") + " – " + date(night.range.to, "HH:mm");
         LinearLayout nightTitle = ui.row();
-        ui.weight(nightTitle, ui.text("昨夜待机  ·  " + period, 14, ui.ink, true));
+        String caption = night.range.schedule.overnight() ? "昨夜待机" : "时段待机";
+        ui.weight(nightTitle, ui.text(caption + "  ·  " + period, 14, ui.ink, true));
         nightTitle.addView(ui.text("时段覆盖 " + coverage(night, StandbyReport.MIN_COVERAGE), 12, ui.muted, false));
         ui.add(card, nightTitle, 10);
         if (night.total.offBattery > 0) {
@@ -191,7 +185,7 @@ final class Pages {
                     + "，期间掉电 " + pct(night.total.offDrop)), 4);
         }
         if (night.longGaps > 0) ui.add(card, ui.note(gapNote(night)), 4);
-        if (night.interruptedTime > night.gapDuration) ui.add(card, ui.note("含跨时段缺口，昨夜共中断 "
+        if (night.interruptedTime > night.gapDuration) ui.add(card, ui.note("含跨时段缺口，时段内共中断 "
                 + time(night.interruptedTime) + "。"), 4);
     }
 

@@ -5,11 +5,11 @@ import java.util.List;
 
 import static com.bjut.batterydiary.UsageReport.Range;
 
-/** 以早晨日期归属每一晚。只比较用户自己的夜间数据，不把固定时段解释为实际睡眠。 */
+/** 以时段结束日期归属每一晚。所有对照晚都按同一套本地钟点重算。 */
 final class StandbyReport {
     static final int HISTORY = 7, MIN_NIGHTS = 3, MIN_HOURS = 3, MIN_COVERAGE = 80;
     static final double MIN_INCREASE = .5, MIN_RATIO = 1.5;
-    enum Status { NO_DATA, ONGOING, LOW_COVERAGE, SHORT, LEARNING, USUAL, ELEVATED }
+    enum Status { NOT_STARTED, NO_DATA, ONGOING, LOW_COVERAGE, SHORT, LEARNING, USUAL, ELEVATED }
 
     final UsageReport[] nights; // 第 0 个是所选夜晚，随后按时间倒序。
     final int validNights;
@@ -31,7 +31,8 @@ final class StandbyReport {
         baseline = count < MIN_NIGHTS ? Double.NaN : (rates[(count-1)/2] + rates[count/2]) / 2;
         UsageReport current = nights[0];
         double rate = current.total.offRate();
-        if (current.recordingTime() == 0) status = Status.NO_DATA;
+        if (day.to < day.nightStart(0)) status = Status.NOT_STARTED;
+        else if (current.recordingTime() == 0) status = Status.NO_DATA;
         else if (day.to < day.nightEnd(0)) status = Status.ONGOING;
         else if (current.coverage() < MIN_COVERAGE) status = Status.LOW_COVERAGE;
         else if (!eligible(current)) status = Status.SHORT;

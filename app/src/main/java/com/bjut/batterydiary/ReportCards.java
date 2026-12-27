@@ -13,7 +13,7 @@ import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
 import static com.bjut.batterydiary.Ui.*;
 import static com.bjut.batterydiary.UsageReport.*;
 
-/** 分析页的周报和夜间对照。只展示数据库线程已经算好的结果。 */
+/** 分析页的掉电线索、周报和夜间对照。只展示数据库线程已经算好的结果。 */
 final class ReportCards {
     private final Ui ui;
     ReportCards(Ui ui) { this.ui = ui; }
@@ -119,7 +119,55 @@ final class ReportCards {
         ui.add(box, bars, 12);
     }
 
-    void standby(LinearLayout body, StandbyReport report) {
+    void peaks(LinearLayout body, DailyReport daily) {
+        LinearLayout box = ui.card(body, 12);
+        LinearLayout title = ui.row();
+        ui.weight(title, ui.text("掉电较快的时段", 17, ui.ink, true));
+        title.addView(ui.text("查看线索  ›", 14, ui.green, true));
+        ui.add(box, title, 0);
+        for (DrainPeak peak : daily.peaks) {
+            LinearLayout row = ui.row();
+            ui.weight(row, ui.text(peakTitle(peak), 14, ui.ink, false));
+            row.addView(ui.text(peak.start.level + "% → " + peak.end.level + "%", 15, ui.heat, true));
+            ui.add(box, row, 12);
+        }
+        ui.action(box, ui.surface, 22, () -> peakDetails(daily));
+    }
+
+    private String peakTitle(DrainPeak peak) {
+        return date(peak.start.time, "HH:mm") + " – " + date(peak.end.time, "HH:mm") + (peak.lit() ? "  ·  亮屏" : "  ·  息屏");
+    }
+
+    private void peakDetails(DailyReport daily) {
+        ScrollView scroll = new ScrollView(ui.context);
+        LinearLayout box = ui.column();
+        ui.pad(box, 22, 8);
+        scroll.addView(box);
+        ui.add(box, ui.note("以下是整机掉电。前台应用和温度仅供核对，不能据此确定耗电原因。"), 0);
+        for (DrainPeak p : daily.peaks) {
+            ui.add(box, ui.text(peakTitle(p), 16, ui.ink, true), 14);
+            ui.add(box, ui.text(interval(p.end.time - p.start.time) + "内下降 " + p.drop() + " 个百分点，"
+                    + rate(p.rate), 14, ui.heat, true), 6);
+            String prior = Double.isFinite(p.baseline) ? "前 7 天同状态 " + rate(p.baseline) : "同状态历史不足";
+            ui.add(box, ui.note(prior + "，提示门槛 " + rate(p.threshold)), 4);
+            if (p.start.temperature != Sample.NA && p.end.temperature != Sample.NA) {
+                ui.add(box, ui.note("电池温度  " + decimal(p.start.celsius(), 1, "°C") + " → "
+                        + decimal(p.end.celsius(), 1, "°C")), 4);
+            }
+            if (p.foreground != null) ui.add(box, ui.note("已识别的前台应用中，“" + p.foreground.label
+                    + "”使用最久，共 " + time(p.foregroundTime) + "。"), 4);
+            else if (p.lit()) ui.add(box, ui.note("这段时间未识别到前台应用。"), 4);
+            else ui.add(box, ui.note("可核对当时的信号、热点和系统后台耗电排行。"), 4);
+            ui.divider(box, 12);
+        }
+        ui.add(box, ui.note("连续放电至少下降两次。解锁亮屏 ≥ " + DrainPeak.LIT_MINUTES
+                + " 分钟且 ≥ " + DrainPeak.LIT_RATE + "%/h，息屏 ≥ " + DrainPeak.OFF_MINUTES + " 分钟且 ≥ "
+                + DrainPeak.OFF_RATE + "%/h。历史充足时还需达到前 7 天同状态的 " + DrainPeak.MULTIPLIER
+                + " 倍。重叠时只取最快一段，最多列 " + DrainPeak.LIMIT + " 段。"), 12);
+        new AlertDialog.Builder(ui.context).setTitle("掉电线索").setView(scroll).setPositiveButton("关闭", null).show();
+    }
+
+    void standby(LinearLayout body, StandbyReport report, Runnable editNight) {
         UsageReport night = report.nights[0];
         if (!report.hasHistory()) return;
         LinearLayout box = ui.card(body, 12);
@@ -127,7 +175,11 @@ final class ReportCards {
         ui.weight(title, ui.text("夜间待机", 17, ui.ink, true));
         title.addView(ui.text("近 " + report.nights.length + " 晚明细  ›", 14, ui.green, true));
         ui.add(box, title, 0);
-        ui.action(box, ui.surface, 22, () -> nightHistory(report));
+        ui.action(box, ui.surface, 22, () -> nightHistory(report, editNight));
+        if (report.status == StandbyReport.Status.NOT_STARTED) {
+            ui.add(box, ui.note("今天的待机时段 " + night.range.schedule.label() + " 尚未开始。"), 8);
+            return;
+        }
         if (report.status == StandbyReport.Status.NO_DATA) {
             ui.add(box, ui.note("当晚暂无记录，可查看之前的夜间待机明细。"), 8);
             return;
@@ -146,7 +198,7 @@ final class ReportCards {
 
     private String standbyNote(StandbyReport report) {
         switch (report.status) {
-            case ONGOING: return "夜间时段尚未结束，" + Range.NIGHT_END + " 后再比较。";
+            case ONGOING: return "夜间时段尚未结束，" + report.nights[0].range.schedule.end + " 后再比较。";
             case LOW_COVERAGE: return "时段覆盖不足 " + StandbyReport.MIN_COVERAGE + "%，不判断是否偏高。";
             case SHORT: return "未接电息屏不足 " + StandbyReport.MIN_HOURS + " 小时，不判断是否偏高。";
             case LEARNING: return "前 " + StandbyReport.HISTORY + " 晚有 " + report.validNights + " 晚达标，至少需要 "
@@ -156,17 +208,18 @@ final class ReportCards {
         }
     }
 
-    private void nightHistory(StandbyReport report) {
+    private void nightHistory(StandbyReport report, Runnable editNight) {
         ScrollView scroll = new ScrollView(ui.context);
         LinearLayout box = ui.column();
         ui.pad(box, 22, 8);
         scroll.addView(box);
-        ui.add(box, ui.note("按早晨日期列出前一晚 " + Range.NIGHT_START + " 至当天 " + Range.NIGHT_END
+        ui.add(box, ui.note("按结束日期列出" + report.nights[0].range.schedule.description()
                 + " 的记录。只计算未接电息屏时段。"), 0);
         for (int i = 0; i < report.nights.length; i++) {
             UsageReport night = report.nights[i];
             String state;
-            if (i == 0 && report.status == StandbyReport.Status.ONGOING) state = "进行中";
+            if (i == 0 && report.status == StandbyReport.Status.NOT_STARTED) state = "未开始";
+            else if (i == 0 && report.status == StandbyReport.Status.ONGOING) state = "进行中";
             else if (night.recordingTime() == 0) state = "无记录";
             else if (night.coverage() < StandbyReport.MIN_COVERAGE) state = "覆盖不足";
             else if (!StandbyReport.eligible(night)) state = "待机过短";
@@ -184,6 +237,7 @@ final class ReportCards {
                 + " 小时才达标。前 " + StandbyReport.HISTORY + " 晚中至少要有 " + StandbyReport.MIN_NIGHTS
                 + " 晚达标。与达标夜晚的掉电率中位数相比，每小时多掉至少 " + StandbyReport.MIN_INCREASE
                 + " 个百分点且达到中位数的 " + StandbyReport.MIN_RATIO + " 倍，才提示偏高。"), 12);
-        new AlertDialog.Builder(ui.context).setTitle("夜间待机明细").setView(scroll).setPositiveButton("关闭", null).show();
+        new AlertDialog.Builder(ui.context).setTitle("夜间待机明细").setView(scroll)
+                .setNeutralButton("调整时段", (d, i) -> editNight.run()).setPositiveButton("关闭", null).show();
     }
 }

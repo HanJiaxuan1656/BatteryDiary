@@ -106,8 +106,13 @@ public class ChargeAnalysisTest {
         }
     }
 
+    private long timeToFull(Session s, Sample live) { return forecast(s, live).remaining; }
     @Test public void estimateRequiresRealRecentGainsAndAnActiveFreshSession() {
         Session s = new Session(Arrays.asList(ac(0,30),ac(2,33),ac(5,35)),true);
+        Forecast basis = forecast(s, s.last);
+        assertFalse(basis.system());
+        assertEquals(5*MINUTE, basis.observed);
+        assertEquals(5, basis.gain);
         assertEquals(65*MINUTE,timeToFull(s,ac(5,35)));
         assertEquals(-1,timeToFull(new Session(s.samples,false),ac(5,35)));
         assertEquals(-1,timeToFull(s,ac(8,35)));
