@@ -111,6 +111,23 @@ public class UpdateTest {
         assertFalse(UpdateJob.fresh(now, now + 1));
         assertFalse(UpdateJob.fresh(now, now - UpdateJob.INTERVAL));
     }
+    @Test public void systemServiceFailuresDoNotMarkAnUpdateAsAnnouncedOrBlockOptOut() throws Exception {
+        android.content.Context restricted = new android.content.ContextWrapper(app) {
+            @Override public Object getSystemService(String name) {
+                if (JOB_SCHEDULER_SERVICE.equals(name) || NOTIFICATION_SERVICE.equals(name)) {
+                    throw new SecurityException("Unavailable in this profile");
+                }
+                return super.getSystemService(name);
+            }
+        };
+        UpdateJob.configure(restricted, true);
+        assertFalse(UpdateJob.schedule(restricted));
+        UpdateJob.notifyOnce(restricted, release());
+        assertFalse(state.contains("announced"));
+        assertFalse(RecorderService.canAlert(restricted));
+        UpdateJob.configure(restricted, false);
+        assertFalse(UpdateJob.enabled(app));
+    }
     @Test public void oldSkippedOrIncompatibleVersionsStaySilent() throws Exception {
         assertFalse(UpdateJob.eligible(app, release()));
         state.edit().putBoolean("enabled", true).apply();

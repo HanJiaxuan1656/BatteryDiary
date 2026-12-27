@@ -34,8 +34,9 @@ public final class UpdateJob extends JobService {
     static void configure(Context c, boolean enable) {
         if (!enable) {
             prefs(c).edit().putBoolean("enabled", false).remove("checked").remove("latest").remove("failedAt").apply();
-            c.getSystemService(JobScheduler.class).cancel(ID);
-            c.getSystemService(NotificationManager.class).cancel(ID);
+            try { c.getSystemService(JobScheduler.class).cancel(ID); }
+            catch (RuntimeException unavailable) { /* 即使系统取消失败，任务也会先检查 enabled 再联网。 */ }
+            cancelNotice(c);
             return;
         }
         prefs(c).edit().putBoolean("enabled", true).apply();
@@ -43,13 +44,15 @@ public final class UpdateJob extends JobService {
     }
     static boolean schedule(Context c) {
         if (!enabled(c)) return false;
-        JobScheduler jobs = c.getSystemService(JobScheduler.class);
-        if (jobs.getPendingJob(ID) != null) return true;
-        JobInfo job = new JobInfo.Builder(ID, new ComponentName(c, UpdateJob.class))
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setRequiresBatteryNotLow(true)
-                .setPeriodic(INTERVAL).build();
-        try { return jobs.schedule(job) == JobScheduler.RESULT_SUCCESS; }
-        catch (IllegalStateException | SecurityException e) { return false; }
+        try {
+            JobScheduler jobs = c.getSystemService(JobScheduler.class);
+            if (jobs == null) return false;
+            if (jobs.getPendingJob(ID) != null) return true;
+            JobInfo job = new JobInfo.Builder(ID, new ComponentName(c, UpdateJob.class))
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setRequiresBatteryNotLow(true)
+                    .setPeriodic(INTERVAL).build();
+            return jobs.schedule(job) == JobScheduler.RESULT_SUCCESS;
+        } catch (RuntimeException unavailable) { return false; }
     }
     static boolean fresh(long now, long then) { return then > 0 && now >= then && now - then < INTERVAL; }
     static boolean eligible(Context c, Release r) {
@@ -94,21 +97,27 @@ public final class UpdateJob extends JobService {
             }
         });
     }
+    static void cancelNotice(Context c) {
+        try { c.getSystemService(NotificationManager.class).cancel(ID); }
+        catch (RuntimeException unavailable) { /* 通知服务不可用时仍能打开前台更新提示。 */ }
+    }
     static void notifyOnce(Context c, Release r) {
-        NotificationManager nm = c.getSystemService(NotificationManager.class);
-        if (!eligible(c, r)) { nm.cancel(ID); return; }
+        if (!eligible(c, r)) { cancelNotice(c); return; }
         SharedPreferences state = prefs(c);
-        if (!nm.areNotificationsEnabled() || state.getInt("announced", 0) == r.code) return;
-        nm.createNotificationChannel(new NotificationChannel(CHANNEL, "版本更新", NotificationManager.IMPORTANCE_DEFAULT));
-        if (nm.getNotificationChannel(CHANNEL).getImportance() == NotificationManager.IMPORTANCE_NONE) return;
-        Intent open = new Intent(c, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent tap = PendingIntent.getActivity(c, ID, open, PendingIntent.FLAG_IMMUTABLE);
+        if (state.getInt("announced", 0) == r.code) return;
         try {
+            NotificationManager nm = c.getSystemService(NotificationManager.class);
+            if (nm == null || !nm.areNotificationsEnabled()) return;
+            nm.createNotificationChannel(new NotificationChannel(CHANNEL, "版本更新", NotificationManager.IMPORTANCE_DEFAULT));
+            NotificationChannel channel = nm.getNotificationChannel(CHANNEL);
+            if (channel == null || channel.getImportance() == NotificationManager.IMPORTANCE_NONE) return;
+            Intent open = new Intent(c, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent tap = PendingIntent.getActivity(c, ID, open, PendingIntent.FLAG_IMMUTABLE);
             nm.notify(ID, new Notification.Builder(c, CHANNEL).setSmallIcon(R.drawable.ic_update)
                     .setContentTitle("电池日记 " + r.name + " 可更新").setContentText("轻触查看新版内容，再决定是否下载。")
                     .setContentIntent(tap).setAutoCancel(true).build());
             state.edit().putInt("announced", r.code).apply();
-        } catch (SecurityException ignored) { /* A foreground prompt still works without notification access. */ }
+        } catch (RuntimeException unavailable) { /* 未成功发送不写 announced，仍可在前台检查。 */ }
     }
     @Override public boolean onStartJob(JobParameters params) {
         if (!enabled(this)) return false;

@@ -24,8 +24,13 @@ final class Ui {
     static final int PINE = 0xff103e37, LIME = 0xffc6f685, WHITE = 0xffffffff;
     final int ink, green, muted, mint, paper, surface, line, danger, heat;
     final Context context;
+    final boolean compact;
     Ui(Context context) {
         this.context = context;
+        // 页面最大宽度 580dp。小屏、分屏或放大系统文字时，三栏指标改成逐行显示，
+        // 避免把「12 小时 30 分」挤进固定高度或通过缩小字号抵消用户的设置。
+        android.content.res.Configuration config = context.getResources().getConfiguration();
+        compact = Math.min(config.screenWidthDp, 580) < 350 * config.fontScale;
         ink = context.getColor(R.color.ink);
         green = context.getColor(R.color.green);
         muted = context.getColor(R.color.muted);
@@ -138,6 +143,7 @@ final class Ui {
         divider(box);
     }
     TextView metric(LinearLayout row, String caption) {
+        if (compact) return metricLine(row, caption, muted, ink);
         LinearLayout box = column();
         box.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView value = number(21, ink);
@@ -147,6 +153,17 @@ final class Ui {
         label.setGravity(Gravity.CENTER);
         box.addView(label);
         weight(row, box);
+        return value;
+    }
+    TextView metricLine(LinearLayout group, String caption, int labelColor, int valueColor) {
+        group.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout line = row();
+        pad(line, 0, 5);
+        weight(line, text(caption, 13, labelColor, false));
+        TextView value = text("", 15, valueColor, true);
+        value.setGravity(Gravity.END);
+        line.addView(value, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.35f));
+        add(group, line, 0);
         return value;
     }
     LinearLayout segment(String[] names, int selection, IntConsumer onSelect) {

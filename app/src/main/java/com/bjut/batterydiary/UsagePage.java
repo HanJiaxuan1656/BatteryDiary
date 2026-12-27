@@ -131,9 +131,17 @@ final class UsagePage {
         row.addView(prev);
         String label = period == DAY ? (r.first.equals(today) ? "今天  ·  " : "") + SHORT.format(r.first)
                 : SHORT.format(r.first) + " – " + SHORT.format(r.last);
-        TextView date = button(label + "  ﹀", 15, () -> calendar(r));
-        date.setMaxLines(1);
-        date.setAutoSizeTextTypeUniformWithConfiguration(11, 15, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        String display = label;
+        if (ui.compact) {
+            DateTimeFormatter brief = DateTimeFormatter.ofPattern("M/d", Locale.CHINA);
+            display = period == DAY ? (r.first.equals(today) ? "今天  " : "") + brief.format(r.first)
+                    : brief.format(r.first) + " – " + brief.format(r.last);
+        }
+        TextView date = button(display + "  ﹀", 15, () -> calendar(r));
+        if (!ui.compact) {
+            date.setMaxLines(1);
+            date.setAutoSizeTextTypeUniformWithConfiguration(11, 15, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        }
         date.setContentDescription(label + "，选择日期");
         ui.weight(row, date);
         TextView next = button("›", 24, () -> select(r.last.plusDays(1), period));
@@ -150,6 +158,10 @@ final class UsagePage {
         if (r.clipped) ui.add(body, ui.note("仅显示最近 30 天内的部分。"), 4);
     }
     private void metric(LinearLayout row, String name, String value) {
+        if (ui.compact) {
+            ui.metricLine(row, name, 0xffcce1d9, WHITE).setText(value);
+            return;
+        }
         LinearLayout box = ui.column();
         TextView v = ui.number(20, WHITE);
         v.setText(value);
@@ -172,20 +184,21 @@ final class UsagePage {
             ui.pad(card, 18, 10);
         }
         ui.add(card, title, 0);
-        TextView value = ui.number(34, WHITE);
+        TextView value = ui.compact ? ui.text("", 25, WHITE, true) : ui.number(34, WHITE);
         value.setText(t.hasData() ? time(t.unlocked) : "暂无记录");
-        card.addView(value, MATCH_PARENT, ui.dp(56));
+        if (ui.compact) ui.add(card, value, 5); else card.addView(value, MATCH_PARENT, ui.dp(56));
         LinearLayout row = ui.row();
         metric(row, "累计掉电", t.covered == 0 ? "—" : pct(t.drop));
         metric(row, "亮屏掉电", t.covered == 0 ? "—" : pct(t.litDrop));
         metric(row, "锁屏及息屏", t.covered == 0 ? "—" : pct(t.offDrop + t.lockedDrop));
         ui.add(card, row, 10);
         if (report.recordingTime() > 0) {
-            ui.add(body, ui.text("开录覆盖率 " + recordingCoverage(report) + "  ·  有效记录 " + time(t.covered), 14, ui.ink, true), 10);
+            String separator = ui.compact ? "\n" : "  ·  ";
+            ui.add(body, ui.text("开录覆盖率 " + recordingCoverage(report) + separator + "有效记录 " + time(t.covered), 14, ui.ink, true), 10);
             String periodCoverage = report.range.weekly ? coverage(report, WeeklyReport.MIN_COVERAGE) : coverage(report);
             String recent = period == DAY && report.lastSample > 0 ? "最近采样 " + date(report.lastSample, "HH:mm:ss")
                     : "开录时长 " + time(report.recordingTime());
-            ui.add(body, ui.note("时段记录覆盖率 " + periodCoverage + "  ·  " + recent), 4);
+            ui.add(body, ui.note("时段记录覆盖率 " + periodCoverage + separator + recent), 4);
             String cadence = report.delays == 0 && report.interruptions == 0 ? "间隔均小于 3 分钟"
                     : "延迟 " + report.delays + " 次  ·  中断 " + report.interruptions + " 次";
             TextView details = button("采样详情  ·  " + cadence + "  ›", 14, () -> samplingDetails(report));
@@ -414,7 +427,7 @@ final class UsagePage {
         ui.add(copy, ui.text(segments, 12, ui.muted, false), 4);
         ui.weight(row, copy);
         LinearLayout values = ui.column();
-        values.setGravity(Gravity.END);
+        values.setGravity(ui.compact ? Gravity.START : Gravity.END);
         boolean timeOnly = item.measuredDischarge() == 0;
         String estimate = item.recovered > 0 ? "系统补录" : "接电使用";
         if (!timeOnly) estimate = "约 " + pct(item.drop);
@@ -426,9 +439,9 @@ final class UsagePage {
         String secondary = order == Ranking.DROP ? (timeOnly ? "仅计时长" : ratio) : estimate;
         ui.add(values, ui.text(primary, 15, ui.green, true), 0);
         TextView share = ui.text(secondary, 12, ui.muted, false);
-        share.setGravity(Gravity.END);
+        share.setGravity(ui.compact ? Gravity.START : Gravity.END);
         ui.add(values, share, 4);
-        row.addView(values);
+        if (ui.compact) ui.add(copy, values, 6); else row.addView(values);
         row.addView(ui.text("  ›", 18, ui.muted, false));
         ui.action(row, 0, 12, () -> detail(item, report));
         ui.add(box, row, 0);

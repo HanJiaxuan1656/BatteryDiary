@@ -29,8 +29,10 @@ final class ForecastView {
         runtime = new RuntimeForecast(latest);
         estimate = ui.text("", 16, WHITE, true);
         link = ui.text("预估依据  ›", 14, LIME, true);
-        ui.add(lead, estimate, 2);
-        ui.add(lead, link, 8);
+        // 窄屏把较长的时间预估放在电量与表盘下方，保留整行空间。
+        LinearLayout description = ui.compact ? hero : lead;
+        ui.add(description, estimate, 2);
+        ui.add(description, link, 8);
         ui.action(hero, PINE, 26, this::details);
     }
 
@@ -55,7 +57,7 @@ final class ForecastView {
         Evidence primary = runtime.primary(s);
         if (primary == null) {
             update(status, battery.state());
-            update(estimate, running ? "正在收集续航数据" : "尚未开启连续记录");
+            update(estimate, running ? "正在收集续航数据" : "连续记录未开启");
         } else {
             String mode = primary == runtime.mixed && primary.mostlyIdle() ? "近期多为息屏" : scenario(primary);
             update(status, battery.state() + " · " + mode);
@@ -107,8 +109,9 @@ final class ForecastView {
         for (Evidence item : new Evidence[]{runtime.lit, runtime.off, runtime.mixed}) {
             boolean selected = item == primary;
             ui.divider(box, 12);
-            LinearLayout row = ui.row();
-            ui.weight(row, ui.text(scenario(item) + (selected ? " · 当前" : ""), 15, ui.ink, true));
+            LinearLayout row = ui.compact ? ui.column() : ui.row();
+            TextView name = ui.text(scenario(item) + (selected ? " · 当前" : ""), 15, ui.ink, true);
+            if (ui.compact) ui.add(row, name, 0); else ui.weight(row, name);
             row.addView(ui.text(item.sufficient() ? "约 " + duration(item.remaining(s.level)) : "—", 15, ui.green, true));
             ui.add(box, row, 12);
             String basis = time(item.duration) + "  ·  下降 " + item.drop + " 个百分点";

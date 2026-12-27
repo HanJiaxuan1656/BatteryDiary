@@ -40,7 +40,7 @@ public final class RecorderService extends Service {
     private HandlerThread timer;
     private Handler worker;
     private SamplingGuard guard;
-    private boolean stopped, awaitingUnplug;
+    private boolean stopped, awaitingUnplug, notificationFailed;
     private final AppOpsManager.OnOpChangedListener permissionChanged = (op, pkg) -> {
         if (!getPackageName().equals(pkg)) return;
         handler.post(() -> {
@@ -59,6 +59,11 @@ public final class RecorderService extends Service {
         return c.getSharedPreferences("settings", MODE_PRIVATE);
     }
     static boolean running() { return active != null && !active.stopped; }
+    // 系统重启、升级或进程被清理后，用户上次的开录意愿可能还在，但服务已经不在了。
+    // 这个标志只用来提示，不能因为打开应用就自行开录，也不能推断上次停止的原因。
+    static boolean needsResume(Context app) {
+        return !running() && prefs(app).getBoolean(RESUMABLE, false);
+    }
     static String recordingStatus() {
         return running() ? active.stats.status(SystemClock.elapsedRealtime()) : "已停止记录";
     }
@@ -72,13 +77,15 @@ public final class RecorderService extends Service {
         return target >= MIN_TARGET && target <= MAX_TARGET ? target : 80;
     }
     static boolean canAlert(Context c) {
-        NotificationManager nm = c.getSystemService(NotificationManager.class);
-        NotificationChannel ch = nm.getNotificationChannel(REMINDER);
-        return nm.areNotificationsEnabled() && (ch == null || ch.getImportance() > NotificationManager.IMPORTANCE_NONE);
+        try {
+            NotificationManager nm = c.getSystemService(NotificationManager.class);
+            NotificationChannel ch = nm.getNotificationChannel(REMINDER);
+            return nm.areNotificationsEnabled() && (ch == null || ch.getImportance() > NotificationManager.IMPORTANCE_NONE);
+        } catch (RuntimeException unavailable) { return false; }
     }
     static void alertChanged() {
-        if (active != null) {
-            active.notifications.cancel(ALERT);
+        if (running()) {
+            active.cancelAlert();
             active.sample("提醒设置", null, true);
         }
     }
@@ -127,11 +134,6 @@ public final class RecorderService extends Service {
             return START_NOT_STICKY;
         }
         if (active == this) return stopped ? START_NOT_STICKY : START_STICKY;
-        notifications = getSystemService(NotificationManager.class);
-        notifications.createNotificationChannel(new NotificationChannel(CHANNEL,
-                "连续记录", NotificationManager.IMPORTANCE_LOW));
-        notifications.createNotificationChannel(new NotificationChannel(REMINDER,
-                "充电提醒", NotificationManager.IMPORTANCE_HIGH));
         IntentFilter events = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
         events.addAction(Intent.ACTION_SCREEN_ON);
         events.addAction(Intent.ACTION_SCREEN_OFF);
@@ -140,6 +142,11 @@ public final class RecorderService extends Service {
         events.addAction(Intent.ACTION_POWER_CONNECTED);
         events.addAction(Intent.ACTION_POWER_DISCONNECTED);
         try {
+            notifications = getSystemService(NotificationManager.class);
+            notifications.createNotificationChannel(new NotificationChannel(CHANNEL,
+                    "连续记录", NotificationManager.IMPORTANCE_LOW));
+            notifications.createNotificationChannel(new NotificationChannel(REMINDER,
+                    "充电提醒", NotificationManager.IMPORTANCE_HIGH));
             startForeground(ONGOING, ongoing("正在读取电池信息"));
             timer = new HandlerThread("battery-sampling");
             timer.start();
@@ -241,25 +248,39 @@ public final class RecorderService extends Service {
         }
     }
 
+    private void cancelAlert() {
+        try { notifications.cancel(ALERT); }
+        catch (RuntimeException unavailable) { Log.w(SamplingGuard.TAG, "Could not cancel reminder", unavailable); }
+    }
+
     private void publish(Battery battery, boolean recorded) {
         if (stopped) return;
         Sample s = battery.value;
         if (recorded) BatteryWidget.refresh(this, battery);
         String label = s.level + "%  ·  " + battery.state();
-        if (!label.equals(shown)) {
-            if (!s.plugged() && wasPlugged) notifications.cancel(ALERT);
-            wasPlugged = s.plugged();
-            notifications.notify(ONGOING, ongoing(label));
-            shown = label;
-        }
         int target = alertTarget(this);
-        // 只有可能发出提醒才向系统查询通知权限和渠道。拔线仍必须传给 latch，重置本轮提醒。
-        boolean enabled = latch.pending(s, target) && prefs(this).getBoolean(ALERT_KEY, false);
-        if (latch.update(s, enabled && canAlert(this), target)) {
-            notifications.notify(ALERT, new Notification.Builder(this, REMINDER)
-                    .setSmallIcon(R.drawable.ic_status).setContentTitle("电量已达到 " + target + "%")
-                    .setContentText("当前电量 " + s.level + "%，可以按需断开电源。")
-                    .setContentIntent(openApp()).setAutoCancel(true).build());
+        // 拔线重置不依赖通知服务。系统暂时拒绝更新通知时，仍然继续落库，下一次可重试。
+        if (!s.plugged()) {
+            latch.update(s, false, target);
+            if (wasPlugged) cancelAlert();
+        }
+        wasPlugged = s.plugged();
+        try {
+            if (!label.equals(shown)) {
+                notifications.notify(ONGOING, ongoing(label));
+                shown = label;
+            }
+            if (latch.pending(s, target) && prefs(this).getBoolean(ALERT_KEY, false) && canAlert(this)) {
+                notifications.notify(ALERT, new Notification.Builder(this, REMINDER)
+                        .setSmallIcon(R.drawable.ic_status).setContentTitle("电量已达到 " + target + "%")
+                        .setContentText("当前电量 " + s.level + "%，可以按需断开电源。")
+                        .setContentIntent(openApp()).setAutoCancel(true).build());
+                latch.update(s, true, target);
+            }
+            notificationFailed = false;
+        } catch (RuntimeException unavailable) {
+            if (!notificationFailed) Journal.get(this).event("通知更新失败，连续记录仍在运行");
+            notificationFailed = true;
         }
     }
 
@@ -296,7 +317,7 @@ public final class RecorderService extends Service {
                 catch (RuntimeException unsupported) { /* Nothing else to unregister for this op. */ }
             }
             unregisterReceiver(changes);
-            notifications.cancel(ALERT);
+            cancelAlert();
             stopForeground(STOP_FOREGROUND_REMOVE);
         }
         notifyView();

@@ -125,9 +125,9 @@ final class Journal extends SQLiteOpenHelper {
     void add(Sample s) { add(s, null, null); }
     void add(Sample reading, SamplingStats stats, SamplingStats.Reading stamp) {
         write(stats, stamp, db -> {
-            // If the first insert failed, the first row that actually survives must still
-            // separate this recording from data saved before the user stopped or restarted.
-            Sample s = stats != null && !stats.hasSaved() && !reading.boundary
+            // 以实际写入结果分段，不能仅看服务上次读取到的状态。丢失插拔点时，即使
+            // 间隔不足 15 分钟，也不能误把充电算成放电或把缺失的应用时段归给上一项。
+            Sample s = stats != null && stats.needsBoundary() && !reading.boundary
                     ? new Sample(reading.time, reading.level, reading.source, reading.temperature,
                             reading.millivolts, reading.microamps, reading.microampHours, true, reading.screen)
                     : reading;
@@ -176,6 +176,8 @@ final class Journal extends SQLiteOpenHelper {
                 main.removeCallbacks(written);
                 main.post(written);
             } catch (SQLiteException e) {
+                // 失败的批次可能已经消耗了一部分系统事件，不能带着旧前台应用继续结算。
+                capture.reset();
                 if (stats != null) {
                     long now = System.currentTimeMillis();
                     if (stats.wasSaved(stamp)) appendEvent(now, "应用时段写入失败，电池读数已保存");
@@ -246,7 +248,16 @@ final class Journal extends SQLiteOpenHelper {
         });
     }
 
-    void restore(DiaryArchive archive, Consumer<Boolean> callback) {
+    private DiaryInventory inventory(SQLiteDatabase db) {
+        try (Cursor c = db.rawQuery("SELECT COUNT(*), (SELECT COUNT(*) FROM foreground), "
+                + "MIN(time), MAX(time) FROM reading", null)) {
+            if (!c.moveToFirst()) throw new SQLiteException("No inventory");
+            return new DiaryInventory(c.getLong(0), c.getLong(1), c.getLong(2), c.getLong(3));
+        }
+    }
+    void inventory(Consumer<DiaryInventory> callback) { query(this::inventory, callback); }
+
+    void restore(DiaryArchive archive, DiaryInventory confirmed, Consumer<Boolean> callback) {
         if (restoring || RecorderService.running() || archive.rows.isEmpty()) { callback.accept(false); return; }
         restoring = true;
         RecorderService.stopRecording(applicationContext);
@@ -255,6 +266,13 @@ final class Journal extends SQLiteOpenHelper {
                 SQLiteDatabase db = getWritableDatabase();
                 db.beginTransaction();
                 try {
+                    // 用户可能在确认框停留很久，甚至从另一个窗口开启过记录。先在同一事务
+                    // 内核对预览范围和数量；若备份已全部过期，也不能先清空再让保留策略删光。
+                    long now = System.currentTimeMillis();
+                    if (!confirmed.matches(inventory(db)) || archive.savedAt > now
+                            || DiaryInventory.of(archive).latest < now - 30 * Analysis.DAY) {
+                        throw new SQLiteException("Restore preview expired");
+                    }
                     db.delete("reading", null, null);
                     db.delete("foreground", null, null);
                     db.delete("legacy_gap", null, null);
@@ -320,6 +338,27 @@ final class Journal extends SQLiteOpenHelper {
         long now = System.currentTimeMillis();
         return query(db -> readings(db, since, now, Integer.MAX_VALUE), callback);
     }
+    // 日记与健康页都要遍历近一个月的数据。与数据库读取使用同一份时间和开录快照，
+    // 在工作线程完成分段和计算；不把整月的曲线复制一份，也不为日记计算容量趋势。
+    static final class Diary {
+        final List<Analysis.Session> sessions;
+        final ChargeAnalysis.Cycle cycle;
+        Diary(List<Sample> rows, boolean running, long now) {
+            sessions = Analysis.sessions(rows, running, now);
+            cycle = ChargeAnalysis.latestCycle(rows);
+        }
+    }
+    PageRead diary(boolean running, Consumer<Diary> callback) {
+        long now = System.currentTimeMillis();
+        return query(db -> new Diary(month(db, now), running, now), callback);
+    }
+    PageRead health(boolean running, int design, Consumer<Analysis.Capacity> callback) {
+        long now = System.currentTimeMillis();
+        return query(db -> new Analysis.Capacity(Analysis.sessions(month(db, now), running, now), design), callback);
+    }
+    private List<Sample> month(SQLiteDatabase db, long now) {
+        return readings(db, now - 30 * Analysis.DAY, now, Integer.MAX_VALUE);
+    }
     private <T> PageRead query(Function<SQLiteDatabase, T> analyze, Consumer<T> callback) {
         return enqueueRead(() -> {
             try {
@@ -331,12 +370,16 @@ final class Journal extends SQLiteOpenHelper {
     static final class Overview {
         final List<Sample> recent;
         final UsageReport today, night;
+        final long lastSaved;
         Overview(List<Sample> rows, UsageReport.Range day, long window) {
             this(rows, day, window, Collections.emptyList());
         }
         Overview(List<Sample> rows, UsageReport.Range day, long window, List<UsageReport.Span> recovered) {
             today = new UsageReport(day, rows, recovered);
             night = UsageReport.summary(day.lastNight(), rows);
+            // reportReadings 还带有左边界前最近的读数。即使几天没开录也能显示时间，
+            // 不把它插入最近 6 小时的曲线，也不额外扫描整月历史。
+            lastSaved = rows.isEmpty() ? 0 : rows.get(rows.size() - 1).time;
             recent = new ArrayList<>();
             for (Sample s : rows) if (s.time >= day.to - window && s.time <= day.to) recent.add(s);
         }

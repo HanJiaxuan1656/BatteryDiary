@@ -1,7 +1,6 @@
 package com.bjut.batterydiary;
 
 import android.app.AlertDialog;
-import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -72,7 +71,7 @@ final class UpdateController {
                 || !UpdateJob.fresh(System.currentTimeMillis(), state.getLong("promptTime", 0)));
     }
     private void offer(Release r) {
-        app.getSystemService(NotificationManager.class).cancel(UpdateJob.ID);
+        UpdateJob.cancelNotice(app);
         state.edit().putInt("announced", r.code).putInt("prompted", r.code)
                 .putLong("promptTime", System.currentTimeMillis()).apply();
         String body = r.notes + "\n\n当前版本 " + BuildConfig.VERSION_NAME + "  ·  " + (r.bytes + 1023) / 1024 + " KB";

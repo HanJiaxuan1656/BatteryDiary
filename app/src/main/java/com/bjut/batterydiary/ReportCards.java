@@ -84,7 +84,7 @@ final class ReportCards {
     }
 
     private void dayBars(LinearLayout box, UsageReport week, Consumer<LocalDate> openDay) {
-        LinearLayout bars = ui.row();
+        LinearLayout bars = ui.compact ? ui.column() : ui.row();
         LocalDate monday = week.range.first.minusDays(week.range.first.getDayOfWeek().getValue()-1);
         double max = 1;
         for (Totals t : week.days.values()) max = Math.max(max, t.drop);
@@ -93,6 +93,19 @@ final class ReportCards {
             Totals t = week.days.get(day);
             boolean selectable = !day.isBefore(week.range.first) && !day.isAfter(week.range.last);
             boolean measured = t != null && t.covered > 0;
+            String label = "周" + "一二三四五六日".charAt(i);
+            if (ui.compact) {
+                // 窄屏七等分后不足以容纳百分数和触控区域，改成可点的日期行。
+                if (selectable) {
+                    LinearLayout line = ui.row();
+                    line.setMinimumHeight(ui.dp(48));
+                    ui.weight(line, ui.text(label + "  " + day.getMonthValue() + "/" + day.getDayOfMonth(), 14, ui.ink, true));
+                    line.addView(ui.text((measured ? pct(t.drop) : "—") + "  ›", 14, ui.green, true));
+                    ui.action(line, 0, 8, () -> openDay.accept(day));
+                    ui.add(bars, line, 0);
+                }
+                continue;
+            }
             LinearLayout column = ui.column();
             column.setGravity(Gravity.CENTER_HORIZONTAL);
             TextView value = ui.number(12, measured ? ui.ink : ui.muted);
@@ -106,7 +119,6 @@ final class ReportCards {
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ui.dp(16), height);
             params.topMargin = ui.dp(58) - height;
             column.addView(bar, params);
-            String label = "周" + "一二三四五六日".charAt(i);
             TextView name = ui.text(label, 12, selectable ? ui.green : ui.muted, selectable);
             name.setGravity(Gravity.CENTER);
             ui.add(column, name, 6);

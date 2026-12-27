@@ -11,7 +11,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.view.Gravity;
@@ -307,23 +306,40 @@ public final class MainActivity extends Activity {
         }
         if (page == 0) {
             pageRead = journal.overview(WINDOWS[0], data -> {
-                if (key != request || !preparePage(data != null)) return;
+                if (key != request) return;
+                if (!preparePage(data != null)) {
+                    controls(body, 12);
+                    return;
+                }
+                if (needsResume(this)) resumeCard(data.lastSaved);
                 pages = new Pages(this, ui, body, data.recent);
                 pages.overview(data.today, data.night, usage::openToday);
                 liveRefresh.run();
             });
             return;
         }
-        long range = page == 1 ? WINDOWS[window] : 30 * Analysis.DAY;
-        pageRead = journal.load(System.currentTimeMillis() - range, data -> {
+        if (page == 2) {
+            pageRead = journal.diary(running(), data -> {
+                if (key != request || !preparePage(data != null)) return;
+                pages = new Pages(this, ui, body);
+                pages.renderDiary(data.sessions, data.cycle);
+            });
+            return;
+        }
+        if (page == 3) {
+            int capacity = design();
+            pageRead = journal.health(running(), capacity, data -> {
+                if (key != request || !preparePage(data != null)) return;
+                pages = new Pages(this, ui, body);
+                pages.health(data, capacity);
+                liveRefresh.run();
+            });
+            return;
+        }
+        pageRead = journal.load(System.currentTimeMillis() - WINDOWS[window], data -> {
             if (key != request || !preparePage(data != null)) return;
             pages = new Pages(this, ui, body, data);
-            switch (page) {
-                case 1: pages.trends(); break;
-                case 2: pages.diary(); break;
-                case 3: pages.health(); break;
-            }
-            if (pages.live != null) liveRefresh.run();
+            pages.trends();
         });
     }
     private boolean preparePage(boolean available) {
@@ -333,6 +349,28 @@ public final class MainActivity extends Activity {
             ui.add(body, ui.text("本地记录读写失败，请检查剩余存储空间。", 14, ui.danger, false), 8);
         }
         return available;
+    }
+
+    private void resumeCard(long lastSaved) {
+        LinearLayout card = ui.card(body, 0);
+        ui.add(card, ui.text("连续记录已中断", 17, ui.ink, true), 0);
+        String last = lastSaved > 0 ? "最近保存：" + date(lastSaved, "M/d HH:mm:ss") + "\n" : "";
+        ui.add(card, ui.note(last + "继续后从现在另起一段，不补算中间的掉电。"), 7);
+        LinearLayout actions = ui.row();
+        TextView off = ui.text("保持关闭", 14, ui.muted, true);
+        TextView resume = ui.text("继续记录", 14, ui.green, true);
+        for (TextView button : new TextView[]{off, resume}) {
+            button.setGravity(Gravity.CENTER);
+            button.setMinimumHeight(ui.dp(48));
+            ui.weight(actions, button);
+        }
+        // 系统可能已在展示提示后重建服务。旧按钮不能误把刚恢复的服务关掉。
+        ui.action(off, 0, 14, () -> {
+            if (needsResume(this)) stopRecording(this);
+            reload(false);
+        });
+        ui.action(resume, ui.mint, 14, () -> { if (needsResume(this)) setTracking(); });
+        ui.add(card, actions, 12);
     }
 
     void setTracking() {
@@ -361,8 +399,7 @@ public final class MainActivity extends Activity {
         } else saveAlert(true);
     }
     private void notificationSettings() {
-        startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+        new BackgroundGuide(this, ui).notificationSettings();
     }
     private void saveAlert(boolean on) {
         preferences.edit().putBoolean(ALERT_KEY, on).apply();
@@ -405,9 +442,10 @@ public final class MainActivity extends Activity {
             ui.divider(box);
             actionRow(box, "充电提醒阈值", ui.green, this::chooseTarget);
             ui.divider(box);
-            LinearLayout night = ui.row();
+            LinearLayout night = ui.compact ? ui.column() : ui.row();
             ui.pad(night, 0, 14);
-            ui.weight(night, ui.text("夜间待机时段", 15, ui.green, true));
+            TextView schedule = ui.text("夜间待机时段", 15, ui.green, true);
+            if (ui.compact) ui.add(night, schedule, 0); else ui.weight(night, schedule);
             night.addView(ui.text(NightSettings.read(this).label() + "  ›", 14, ui.muted, false));
             ui.action(night, 0, 10, this::editNight);
             ui.add(box, night, 0);

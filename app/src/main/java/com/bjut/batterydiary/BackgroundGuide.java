@@ -128,10 +128,16 @@ final class BackgroundGuide {
     private Intent appInfo() {
         return new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + app.getPackageName()));
     }
+    void notificationSettings() {
+        open(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, app.getPackageName()), "通知");
+    }
     private void open(Intent intent, String title) {
         if (launch(intent)) return;
-        if (Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS.equals(intent.getAction()) && launch(appInfo())) {
-            Toast.makeText(app, "无法直达“" + title + "”，请查看应用信息中的电池选项，或在手机设置中搜索。", Toast.LENGTH_LONG).show();
+        boolean notification = Settings.ACTION_APP_NOTIFICATION_SETTINGS.equals(intent.getAction());
+        if ((notification || Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS.equals(intent.getAction())) && launch(appInfo())) {
+            String option = notification ? "通知" : "电池";
+            Toast.makeText(app, "无法直达“" + title + "”，请查看应用信息中的" + option + "选项，或在手机设置中搜索。", Toast.LENGTH_LONG).show();
             return;
         }
         launch(new Intent(Settings.ACTION_SETTINGS));

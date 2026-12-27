@@ -17,8 +17,13 @@ final class Battery {
     final String technology;
 
     static Battery read(Context context, boolean boundary) {
-        Intent i = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        return from(context, i, boundary);
+        try {
+            Intent i = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            return from(context, i, boundary);
+        } catch (RuntimeException unavailable) {
+            // 个别系统服务重启期间连粘性广播也读不到。概览和记录服务都按缺读数处理。
+            return null;
+        }
     }
 
     static Battery from(Context context, Intent i, boolean boundary) {

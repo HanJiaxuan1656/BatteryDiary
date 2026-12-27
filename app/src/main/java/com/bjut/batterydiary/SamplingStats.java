@@ -37,7 +37,8 @@ final class SamplingStats {
         return firstFailure;
     }
 
-    synchronized boolean hasSaved() { return previousSaved != null; }
+    // 由日记队列在真正写入前判断。写入失败期间可能发生插拔、锁屏，不能跨过失败点计算。
+    synchronized boolean needsBoundary() { return previousSaved == null || writeError; }
     synchronized boolean wasSaved(Reading r) { return previousSaved == r; }
 
     synchronized boolean due(long realtime) {
@@ -64,7 +65,7 @@ final class SamplingStats {
         if (before == null || writeError || connected != plugged) {
             event = (before == null ? "首次保存" : "已保存") + " · " + r.source + (connected ? " · 接电" : " · 未接电");
         }
-        if (writeError) event += " · 写入恢复";
+        if (writeError) event += " · 写入恢复，已另起一段";
         writeError = false;
         plugged = connected;
         if (r.automatic) {

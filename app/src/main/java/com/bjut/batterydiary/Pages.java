@@ -26,6 +26,9 @@ final class Pages {
     private Battery lastReading;
     Consumer<Battery> live;
 
+    Pages(MainActivity app, Ui ui, LinearLayout body) {
+        this(app, ui, body, java.util.Collections.emptyList());
+    }
     Pages(MainActivity app, Ui ui, LinearLayout body, List<Sample> rows) {
         this.app = app; this.ui = ui; this.body = body; this.rows = rows;
     }
@@ -54,7 +57,7 @@ final class Pages {
     }
 
     void overview(UsageReport today, UsageReport night, Runnable openToday) {
-        LinearLayout hero = ui.card(body, 0);
+        LinearLayout hero = ui.card(body, body.getChildCount() == 0 ? 0 : 12);
         ui.pad(hero, 20, 20);
         LinearLayout first = ui.row();
         LinearLayout lead = ui.column();
@@ -63,29 +66,32 @@ final class Pages {
         TextView level = ui.number(60, WHITE);
         level.setLetterSpacing(-.045f);
         lead.addView(level, MATCH_PARENT, ui.dp(80));
-        List<Session> historyRows = sessions(rows, running, now);
+        // 服务可能刚重启且第一次落库就失败了。不能把同电量的上一段当成本次续航依据。
+        List<Session> historyRows = sessions(rows, running && !Journal.get(app).error, now);
         Session latest = historyRows.isEmpty() ? null : historyRows.get(0);
-        ForecastView forecast = new ForecastView(ui, hero, lead, status, latest, running);
         ui.weight(first, lead);
         ChargeDial dial = new ChargeDial(app);
-        int dialSize = Math.min(ui.dp(134), Math.round(app.getResources().getDisplayMetrics().widthPixels * .33f));
+        int dialSize = Math.min(ui.dp(ui.compact ? 80 : 134), Math.round(app.getResources().getDisplayMetrics().widthPixels * .33f));
         first.addView(dial, dialSize, dialSize);
         ui.add(hero, first, 0);
+        ForecastView forecast = new ForecastView(ui, hero, lead, status, latest, running);
         boolean hasSummary = today.total.hasData() || today.interruptedTime > 0
                 || night.total.offBattery > 0 || night.interruptedTime > 0;
         if (hasSummary) dailySummary(today, night, openToday);
         else app.controls(body, 12);
+        LinearLayout toggle = ui.row();
         LinearLayout metrics = ui.row();
         LinearLayout stats = ui.card(body, 12);
-        ui.pad(stats, 6, 0);
-        ui.pad(metrics, 0, 14);
-        ui.add(stats, metrics, 0);
+        ui.pad(stats, ui.compact ? 16 : 6, 0);
+        ui.pad(toggle, 0, ui.compact ? 9 : 14);
+        ui.add(stats, toggle, 0);
+        ui.weight(toggle, metrics);
         TextView temp = ui.metric(metrics, "电池温度");
         TextView volts = ui.metric(metrics, "电压");
         TextView watts = ui.metric(metrics, "净功率");
         TextView arrow = ui.text("", 15, ui.green, true);
         ui.pad(arrow, 6, 0);
-        metrics.addView(arrow);
+        toggle.addView(arrow);
         LinearLayout extra = ui.column();
         ui.pad(extra, 12, 12);
         ui.add(stats, extra, 0);
@@ -95,7 +101,7 @@ final class Pages {
             arrow.setContentDescription(app.readingsOpen ? "收起实时读数" : "展开实时读数");
             if (app.readingsOpen) showReadings(extra, lastReading);
         };
-        ui.action(metrics, ui.surface, 22, () -> {
+        ui.action(toggle, ui.surface, 22, () -> {
             app.readingsOpen = !app.readingsOpen;
             expand.run();
         });
@@ -168,16 +174,18 @@ final class Pages {
             if (t.recovered > 0) ui.add(card, ui.note(recoveryNote(t)), 4);
         } else if (today.recordingTime() == 0) ui.add(card, ui.note("今天还没有连续采样。"), 8);
         if (today.recordingTime() > 0) {
-            ui.add(card, ui.note("有效记录 " + time(t.covered) + "  ·  开录覆盖率 " + recordingCoverage(today)), 10);
+            ui.add(card, ui.note("有效记录 " + time(t.covered) + (ui.compact ? "\n" : "  ·  ")
+                    + "开录覆盖率 " + recordingCoverage(today)), 10);
             if (today.interruptedTime > 0) ui.add(card, ui.note("今日采样中断 " + time(today.interruptedTime)
                     + "，点此查看详情。"), 6);
         }
         if (night.total.offBattery == 0 && night.interruptedTime == 0) return;
         ui.divider(card, 10);
         String period = date(night.range.from, "HH:mm") + " – " + date(night.range.to, "HH:mm");
-        LinearLayout nightTitle = ui.row();
+        LinearLayout nightTitle = ui.compact ? ui.column() : ui.row();
         String caption = night.range.schedule.overnight() ? "昨夜待机" : "时段待机";
-        ui.weight(nightTitle, ui.text(caption + "  ·  " + period, 14, ui.ink, true));
+        TextView title = ui.text(caption + "  ·  " + period, 14, ui.ink, true);
+        if (ui.compact) ui.add(nightTitle, title, 0); else ui.weight(nightTitle, title);
         nightTitle.addView(ui.text("时段覆盖 " + coverage(night, StandbyReport.MIN_COVERAGE), 12, ui.muted, false));
         ui.add(card, nightTitle, 10);
         if (night.total.offBattery > 0) {
@@ -258,9 +266,9 @@ final class Pages {
         ui.weight(row, button);
     }
 
-    private void cycleSummary(ChargeAnalysis.Cycle cycle) {
+    private void cycleSummary(ChargeAnalysis.Cycle cycle, boolean hasHistory) {
         if (cycle == null) {
-            if (!rows.isEmpty()) ui.add(body, ui.note("记录到充电和拔线后，这里会显示本轮用电。"), 12);
+            if (hasHistory) ui.add(body, ui.note("记录到充电和拔线后，这里会显示本轮用电。"), 12);
             return;
         }
         LinearLayout card = ui.card(body, 12);
@@ -279,11 +287,8 @@ final class Pages {
         if (cycle.unknownScreen > 0) ui.add(card, ui.note("部分记录缺少屏幕状态，无法统计亮屏时长。"), 6);
     }
 
-    void diary() {
-        renderDiary(sessions(rows, running, now), ChargeAnalysis.latestCycle(rows));
-    }
     // 同一份快照只做一次分段，切换筛选无需重读近 30 天的采样。新记录到达时再更新快照。
-    private void renderDiary(List<Session> history, ChargeAnalysis.Cycle cycle) {
+    void renderDiary(List<Session> history, ChargeAnalysis.Cycle cycle) {
         ui.add(body, ui.segment(new String[]{"全部", "充电", "放电"}, app.filter,
                 i -> {
                     app.filter = i;
@@ -291,7 +296,7 @@ final class Pages {
                     body.removeAllViews();
                     renderDiary(history, cycle);
                 }), 0);
-        if (app.filter != 1) cycleSummary(cycle);
+        if (app.filter != 1) cycleSummary(cycle, !history.isEmpty());
         LinearLayout list = ui.column();
         ui.add(body, list, 0);
         appendSessions(list, history, 0, app.limit, "", null);
@@ -453,9 +458,7 @@ final class Pages {
         }
     }
 
-    void health() {
-        int design = app.design();
-        Capacity capacity = new Capacity(sessions(rows, running, now), design);
+    void health(Capacity capacity, int design) {
         LinearLayout hero = ui.card(body, 0);
         hero.setBackground(ui.shape(PINE, 24));
         ui.add(hero, ui.text("容量健康度估算", 15, LIME, true), 0);
