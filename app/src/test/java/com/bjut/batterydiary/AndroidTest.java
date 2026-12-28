@@ -376,7 +376,10 @@ public class AndroidTest {
         RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
         try {
             service.onStartCommand(new Intent(),0,1);
-            assertEquals(1, read().size());
+            List<Sample> started = read();
+            assertEquals(1, started.size());
+            // 即使下一条读数有新时间戳，也要被去重，而不是碰巧被同毫秒判重挡住。
+            await(() -> System.currentTimeMillis() > started.get(0).time);
             for (int i=0;i<8;i++) RecorderService.checkpoint();
             assertEquals(1,read().size());
             app.sendStickyBroadcast(reading(74,1));
@@ -1154,16 +1157,20 @@ public class AndroidTest {
         RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
         try {
             service.onStartCommand(new Intent(), 0, 1);
-            assertEquals(1, read().size());
+            List<Sample> started = read();
+            assertEquals(1, started.size());
             assertTrue(RecorderService.recordingStatus().contains("等待首次自动采样"));
-            // 直接调用 onStart 的采样入口。Robolectric 重建窗口或 idleFor 会重置模拟的休眠时间。
+            // 模拟深度休眠只推进运行时钟；另外保证墙钟跨过上一条读数的毫秒。
+            await(() -> System.currentTimeMillis() > started.get(0).time);
             ShadowSystemClock.simulateDeepSleep(java.time.Duration.ofMinutes(4));
             RecorderService.checkpoint();
-            assertEquals(2, read().size());
+            List<Sample> saved = read();
+            assertEquals(2, saved.size());
             assertTrue(RecorderService.diagnostics(), RecorderService.recordingStatus().contains("采样延迟"));
             assertTrue(RecorderService.diagnostics().contains("最近自动采样（已保存）：暂无"));
             assertTrue(history().contains("延迟后保存现场读数"));
             // 与上一次界面读数相隔不到一分钟，但后台的分钟广播已到期。
+            await(() -> System.currentTimeMillis() > saved.get(1).time);
             ShadowSystemClock.simulateDeepSleep(java.time.Duration.ofSeconds(1));
             app.sendBroadcast(new Intent(Intent.ACTION_TIME_TICK));
             shadowOf(Looper.getMainLooper()).idle();
