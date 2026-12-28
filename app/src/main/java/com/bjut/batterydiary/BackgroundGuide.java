@@ -40,6 +40,7 @@ final class BackgroundGuide {
         return value == null ? "请手动查看" : value ? yes : no;
     }
 
+    String optimization() { return state(exempt, "已豁免", "未豁免"); }
     String hint() {
         if (Boolean.TRUE.equals(restricted)) return "系统已限制后台活动";
         if (Boolean.TRUE.equals(saver)) return "省电模式可能延迟采样";

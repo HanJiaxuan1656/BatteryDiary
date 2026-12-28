@@ -11,6 +11,7 @@ final class RuntimeForecast {
         long duration, idle;
         int drop, changes;
         private final boolean standby;
+        double factor = 1;
         private Evidence(boolean standby) { this.standby = standby; }
 
         private void add(Sample a, Sample b) {
@@ -29,14 +30,16 @@ final class RuntimeForecast {
         boolean mostlyIdle() { return duration > 0 && idle * 5 >= duration * 4; }
         // 描述证据量，不宣称预测有某个准确率。一次跳变即使掉了很多电，也只算一次。
         boolean substantial() { return duration >= 30 * MINUTE && drop >= 5 && changes >= 3; }
-        double rate() { return sufficient() ? drop * (double) HOUR / duration : Double.NaN; }
-        long remaining(int level) { return sufficient() ? Math.round(level * (double) duration / drop) : -1; }
+        double rate() { return sufficient() ? drop * (double) HOUR / duration * factor : Double.NaN; }
+        long remaining(int level) { return sufficient() ? Math.round(level * (double) duration / drop / factor) : -1; }
     }
 
     final Evidence lit, off, mixed;
     private final Sample last;
 
-    RuntimeForecast(Session latest) {
+    RuntimeForecast(Session latest) { this(latest, 1); }
+
+    RuntimeForecast(Session latest, double factor) {
         Evidence allLit = new Evidence(false), all = new Evidence(false);
         Evidence recentLit = new Evidence(false), recent = new Evidence(false);
         off = new Evidence(true);
@@ -59,6 +62,7 @@ final class RuntimeForecast {
         // 短窗口达标就优先反映最近的负载；息屏变化慢，始终累计最多三小时。
         lit = recentLit.sufficient() ? recentLit : allLit;
         mixed = recent.sufficient() ? recent : all;
+        mixed.factor = factor;
     }
 
     boolean matches(Sample live) {

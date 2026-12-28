@@ -9,6 +9,7 @@ final class SamplingStats {
         final long time, elapsed, uptime;
         final String source;
         final boolean automatic;
+        int marker;
         Reading(long time, long elapsed, long uptime, String source, boolean automatic) {
             this.time = time;
             this.elapsed = elapsed;
@@ -16,6 +17,23 @@ final class SamplingStats {
             this.source = source;
             this.automatic = automatic;
         }
+    }
+    // 服务启动时只读一次开机计数。比较同一本机日记里的两次启动，不能靠墙钟推断重启。
+    int boot = -1;
+    int startMarker;
+    boolean permissionWatched;
+    synchronized RecordingQuality.Trace trace(Reading r) {
+        int marker = writeError ? RecordingQuality.WRITE_ERROR
+                : r.marker != RecordingQuality.NONE ? r.marker : previousSaved == null ? startMarker : RecordingQuality.NONE;
+        long sleep = -1;
+        if (previousSaved != null && !writeError) {
+            long elapsed = r.elapsed - previousSaved.elapsed;
+            // 改过系统时间或时钟不同步时，不把墙钟跳变解释成深度休眠。
+            if (elapsed >= Analysis.DELAYED && Math.abs(elapsed - (r.time - previousSaved.time)) < 2000) {
+                sleep = Math.max(0, Math.min(elapsed, elapsed - (r.uptime - previousSaved.uptime)));
+            }
+        }
+        return new RecordingQuality.Trace(r.automatic, boot, marker, sleep);
     }
     private Reading first, last, lastAutoRead, lastAutoSaved, previousSaved;
     private String latestDelay;
@@ -45,6 +63,14 @@ final class SamplingStats {
         // 启动读数只作为第一次定时检查的基准。之后的界面读数不重置这个计时器。
         Reading baseline = lastAutoRead == null ? first : lastAutoRead;
         return baseline == null || realtime - baseline.elapsed >= Analysis.MINUTE;
+    }
+
+    // 用与定时采样相同的单调时钟判断两秒窗口。系统校时不应改变去重时长；
+    // 读取无效或写入失败后，要让下一条有效读数立即参与保存。
+    synchronized boolean canMergeCheckpoint(long realtime) {
+        if (last == null || invalidNow || needsBoundary() || due(realtime)) return false;
+        long age = realtime - last.elapsed;
+        return age >= 0 && age < 2000;
     }
 
     synchronized Reading record(long now, long realtime, long awake, String source, boolean checkpoint) {

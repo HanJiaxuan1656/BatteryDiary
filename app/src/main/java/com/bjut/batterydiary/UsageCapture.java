@@ -55,8 +55,15 @@ final class UsageCapture {
         tracking = unavailable = false;
         foreground = null;
     }
-    void record(SQLiteDatabase db, Sample next) {
+    void record(SQLiteDatabase db, Sample next, boolean permissionWatched) {
         // A permission change or a recorder restart must break the recovery window too.
+        // 连续息屏且在正常采样时，没有待结算时段，也不必每分钟跨进程查应用权限。
+        // 保留最后一个已知端点；缺口、解锁和权限回调仍走原有的授权检查或重置。
+        if (permissionWatched && !tracking && last != null && next.screen == Sample.OFF && last.screen == Sample.OFF
+                && Analysis.adjacent(last, next)) {
+            last = next;
+            return;
+        }
         if ((!tracking && next.screen == Sample.UNKNOWN) || !allowed(app)) { reset(); return; }
         if (last != null && !Analysis.adjacent(last, next)) {
             Sample before = last;

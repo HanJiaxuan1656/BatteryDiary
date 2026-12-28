@@ -59,6 +59,41 @@ final class Ui {
         d.setCornerRadius(dp(radius));
         return d;
     }
+    void empty(LinearLayout box, String title, String hint) {
+        LinearLayout message = column();
+        message.setGravity(Gravity.CENTER);
+        pad(message, 4, 15);
+        ImageView icon = icon(R.drawable.ic_chart, green, 10);
+        icon.setBackground(shape(mint, 21));
+        message.addView(icon, dp(42), dp(42));
+        TextView t = text(title, 15, ink, true);
+        t.setGravity(Gravity.CENTER);
+        add(message, t, 10);
+        TextView desc = note(hint);
+        desc.setGravity(Gravity.CENTER);
+        add(message, desc, 5);
+        add(box, message, 0);
+    }
+
+    GradientDrawable hero() {
+        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xff0d493e, 0xff0c342f});
+        d.setCornerRadius(dp(24));
+        return d;
+    }
+    void heroAction(View v, Runnable click) {
+        v.setBackground(new RippleDrawable(ColorStateList.valueOf(0x22ffffff), hero(), shape(WHITE, 24)));
+        v.setFocusable(true);
+        v.setOnClickListener(ignored -> click.run());
+    }
+    void explanation(LinearLayout parent, String title, String detail) {
+        TextView link = text(title + "  ›", 14, green, true);
+        link.setMinimumHeight(dp(44));
+        link.setGravity(Gravity.CENTER_VERTICAL);
+        action(link, 0, 12, () -> new android.app.AlertDialog.Builder(context).setTitle(title)
+                .setMessage(detail).setPositiveButton("关闭", null).show());
+        add(parent, link, 2);
+    }
     void action(View v, int color, int radius, Runnable click) {
         v.setBackground(new RippleDrawable(ColorStateList.valueOf((green & 0xffffff) | 0x22000000),
                 shape(color, radius), shape(WHITE, radius)));
@@ -81,7 +116,15 @@ final class Ui {
     }
     // 电压、温度与系统状态常连续多次相同。相等时不触发 TextView 重新排版。
     static void update(TextView view, String value) {
-        if (!value.contentEquals(view.getText())) view.setText(value);
+        if (value.contentEquals(view.getText())) return;
+        // 只在可见数值确实改变时轻淡入；不滚动伪造中间电量，不给后台添加循环动画。
+        if (view.isShown() && view.getWidth() > 0 && view.length() > 0
+                && android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            view.animate().cancel();
+            view.setAlpha(.70f);
+            view.animate().alpha(1f).setDuration(145).start();
+        }
+        view.setText(value);
     }
     TextView number(int size, int color) {
         TextView t = text("", size, color, true);
@@ -142,14 +185,16 @@ final class Ui {
         add(box, row, 0);
         divider(box);
     }
-    TextView metric(LinearLayout row, String caption) {
-        if (compact) return metricLine(row, caption, muted, ink);
+    TextView metric(LinearLayout row, String caption) { return metric(row, caption, false); }
+    TextView metric(LinearLayout row, String caption, boolean dark) {
+        int labelColor = dark ? 0xffc7e1d8 : muted, valueColor = dark ? WHITE : ink;
+        if (compact) return metricLine(row, caption, labelColor, valueColor);
         LinearLayout box = column();
         box.setGravity(Gravity.CENTER_HORIZONTAL);
-        TextView value = number(21, ink);
+        TextView value = number(dark ? 19 : 21, valueColor);
         value.setGravity(Gravity.CENTER);
         box.addView(value, MATCH_PARENT, dp(32));
-        TextView label = text(caption, 12, muted, false);
+        TextView label = text(caption, 12, labelColor, false);
         label.setGravity(Gravity.CENTER);
         box.addView(label);
         weight(row, box);

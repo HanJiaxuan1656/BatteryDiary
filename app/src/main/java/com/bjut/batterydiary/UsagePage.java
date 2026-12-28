@@ -172,7 +172,7 @@ final class UsagePage {
     private void hero(LinearLayout body, UsageReport report, TextView ranking) {
         Totals t = report.total;
         LinearLayout card = ui.card(body, 4);
-        card.setBackground(ui.shape(PINE, 24));
+        card.setBackground(ui.hero());
         LinearLayout title = ui.row();
         ui.weight(title, ui.text("解锁亮屏时间", 14, LIME, true));
         if (ranking != null) {
@@ -279,7 +279,7 @@ final class UsagePage {
             if (!Double.isFinite(t.offRate())) missing += (missing.isEmpty() ? "" : "、") + "息屏不足 " + Totals.MIN_OFF_HOURS + " 小时";
             ui.add(box, ui.note("未接电有效采样中，" + missing + "，不估算对应掉电率。"), 8);
         }
-        ui.add(box, ui.note("前 7 天不含当天，按有效时长加权。每项至少需要 " + DailyReport.MIN_DAYS + " 天达标记录。"), 8);
+        ui.explanation(box, "前 7 天如何比较？", "前 7 天不含当天，按有效时长加权。每项至少需要 " + DailyReport.MIN_DAYS + " 天达标记录。未接电亮屏至少 10 分钟、息屏至少 1 小时才计入对应的对照。");
     }
     private String difference(String state, double current, double baseline) {
         double delta = current - baseline;
@@ -292,6 +292,7 @@ final class UsagePage {
         Totals t = report.total;
         TextView ranking = report.apps.isEmpty() ? null : ui.text("", 18, ui.ink, true);
         hero(body, report, ranking);
+        if (daily != null) ui.add(body, button("查看当天记录质量  ›", 14, () -> app.quality(report.range.first)), 0);
         if (daily != null) {
             if (t.covered > 0) dailyCard(body, report, daily);
             ReportCards cards = new ReportCards(ui);
@@ -309,7 +310,7 @@ final class UsagePage {
                 ui.add(box, ui.note(t.hasData() ? "记录已停止，以下仅包含已记录的时段。" : "开启连续记录后，才会统计解锁亮屏时间和用电变化。"), 0);
                 ui.add(box, button("开启连续记录", 15, app::setTracking), 0);
             } else if (!t.hasData()) {
-                ui.add(box, ui.note("这个时段还没有有效记录。停录期间不统计，采样中断时不估算掉电。"), 0);
+                ui.empty(box, "这个时段还没有有效记录", "停录期间不统计，采样中断时不估算掉电。");
             }
             if (!allowed) {
                 if (showStart) ui.divider(box);

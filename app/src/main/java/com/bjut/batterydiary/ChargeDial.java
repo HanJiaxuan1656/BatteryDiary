@@ -2,48 +2,81 @@ package com.bjut.batterydiary;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.view.View;
 
-/** The numeric reading is exposed as adjacent, accessible text. */
+/** 电量文字由旁边的 TextView 朗读。仅充电时用闪电，避免用户误认放电时也在充电。 */
 final class ChargeDial extends View {
     private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF circle = new RectF(11, 11, 125, 125);
     private final Path bolt = new Path();
+    private final Shader glow = new LinearGradient(24, 119, 110, 16, 0xff48cfaa, Ui.LIME, Shader.TileMode.CLAMP);
     private int level = -1;
+    private boolean charging;
 
     ChargeDial(Context context) {
         super(context);
         bolt.moveTo(73, 40); bolt.lineTo(48, 72); bolt.lineTo(65, 72);
         bolt.lineTo(60, 96); bolt.lineTo(89, 62); bolt.lineTo(71, 62); bolt.close();
     }
-    void setLevel(int level) {
-        if (this.level == level) return;
+    void setLevel(int level, boolean charging) {
+        if (this.level == level && this.charging == charging) return;
         this.level = level;
+        this.charging = charging;
         invalidate();
     }
-    @Override protected void onDraw(Canvas canvas) {
+    @Override protected void onDraw(Canvas c) {
         float size = Math.min(getWidth(), getHeight());
-        canvas.translate((getWidth() - size) / 2, (getHeight() - size) / 2);
-        canvas.scale(size / 136f, size / 136f);
-        int bright = level >= 0 && level <= 20 ? 0xffffc982 : Ui.LIME;
+        c.translate((getWidth()-size)/2, (getHeight()-size)/2);
+        c.scale(size/136f, size/136f);
+        boolean low = level >= 0 && level <= 20;
+        int bright = low ? 0xffffca82 : Ui.LIME;
         ink.setStrokeCap(Paint.Cap.ROUND);
         ink.setStyle(Paint.Style.STROKE);
         ink.setStrokeWidth(10);
         ink.setColor(0x2cffffff);
-        canvas.drawArc(circle, -90, 360, false, ink);
-        ink.setColor(bright);
-        if (level > 0) canvas.drawArc(circle, -90, 3.6f * level, false, ink);
-        ink.setStrokeWidth(1.6f);
-        for (int i = 0; i < 60; ++i) {
-            ink.setColor(i * 100 < level * 60 ? 0xaac6f685 : 0x33ffffff);
-            canvas.drawLine(68, 21, 68, i % 5 == 0 ? 27 : 24, ink);
-            canvas.rotate(6, 68, 68);
+        c.drawArc(circle, 135, 270, false, ink);
+        if (level > 0) {
+            ink.setColor(bright);
+            if (!low) ink.setShader(glow);
+            c.drawArc(circle, 135, 2.7f * level, false, ink);
+            ink.setShader(null);
+            c.save();
+            c.rotate(135 + level*2.7f, 68, 68);
+            ink.setStyle(Paint.Style.FILL);
+            ink.setColor(Ui.WHITE); c.drawCircle(125, 68, 5.4f, ink);
+            ink.setColor(Ui.PINE); c.drawCircle(125, 68, 2.6f, ink);
+            c.restore();
         }
-        ink.setColor(level < 0 ? 0x55ffffff : bright);
+        ink.setStrokeWidth(1.5f);
+        c.save();
+        c.rotate(-135, 68, 68);
+        for (int i=0; i<=40; i++) {
+            ink.setColor(i*100 <= level*40 ? bright : 0x44ffffff);
+            c.drawLine(68, 21, 68, i%5 == 0 ? 27 : 24, ink);
+            c.rotate(6.75f, 68, 68);
+        }
+        c.restore();
+        if (level < 0) return;
+        ink.setColor(bright);
         ink.setStyle(Paint.Style.FILL);
-        canvas.drawPath(bolt, ink);
+        if (charging) c.drawPath(bolt, ink);
+        else {
+            ink.setStyle(Paint.Style.STROKE);
+            ink.setStrokeWidth(3);
+            c.drawRoundRect(47, 56, 86, 80, 6, 6, ink);
+            c.drawLine(91, 65, 91, 71, ink);
+            ink.setStyle(Paint.Style.FILL);
+            if (level > 0) c.drawRoundRect(51, 60, 51+31*level/100f, 76, 3, 3, ink);
+        }
+        ink.setTextAlign(Paint.Align.CENTER);
+        ink.setTextSize(11);
+        ink.setColor(0xccffffff);
+        c.drawText("0", 39, 118, ink);
+        c.drawText("100", 97, 118, ink);
     }
 }

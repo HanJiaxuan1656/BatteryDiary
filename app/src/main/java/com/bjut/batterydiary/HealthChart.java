@@ -10,6 +10,7 @@ import static com.bjut.batterydiary.Ui.*;
 /** The x-axis is completed estimates in recording order, not interpolated daily values. */
 @android.annotation.SuppressLint("ViewConstructor")
 final class HealthChart extends View {
+    private final ChartCursor cursor = new ChartCursor(this);
     private final Ui ui;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final List<Analysis.Estimate> points;
@@ -45,7 +46,7 @@ final class HealthChart extends View {
     }
     @Override protected void onDraw(Canvas c) {
         paint.setTextSize(ui.dp(11)); paint.setTextAlign(Paint.Align.RIGHT);
-        paint.setColor(ui.green); c.drawText(description(), getWidth(), ui.dp(15), paint);
+        cursor.draw(c, x(selected), getContentDescription().toString());
         for (int i=0; i<=2; i++) {
             float py = ui.dp(32) + i*(getHeight()-ui.dp(57))/2f;
             paint.setStrokeWidth(ui.dp(1)); paint.setColor(ui.line);
@@ -68,10 +69,14 @@ final class HealthChart extends View {
     }
     @Override public boolean onTouchEvent(MotionEvent e) {
         if (e.getActionMasked() == MotionEvent.ACTION_CANCEL) return true;
+        cursor.track(e);
         int index = Math.round((e.getX()-left())/width()*(points.size()-1));
-        selected = Math.max(0, Math.min(points.size()-1, index));
-        setContentDescription(description());
-        invalidate();
+        index = Math.max(0, Math.min(points.size()-1, index));
+        if (selected != index) {
+            selected = index;
+            setContentDescription(description());
+            invalidate();
+        }
         if (e.getActionMasked() == MotionEvent.ACTION_UP) performClick();
         return true;
     }

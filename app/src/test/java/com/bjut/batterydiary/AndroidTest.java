@@ -287,6 +287,105 @@ public class AndroidTest {
         bitmap.recycle();
     }
 
+    @Test public void qualityShowsSavedSourcesAndLocalReviewWithoutChangingHistory() throws Exception {
+        UsageReport.Range day = yesterday();
+        long base = day.from;
+        SamplingStats stats = new SamplingStats();
+        stats.boot = 5;
+        for (int i = 0; i <= 22*60; i++) {
+            // 留下延迟和真正的缺口，再充满一次；全部为合成的本机读数。
+            if (i > 60 && i < 71 || i > 181 && i < 195 || i > 515 && i < 559 || i > 1160 && i < 1190) continue;
+            long t = base + i*min;
+            int level = i < 600 ? 92-i/12 : i <= 660 ? Math.min(100,42+i-600) : 100-(i-660)/14;
+            int source = i >= 600 && i <= 660 ? 1 : 0;
+            long asleep = i >= 71 ? 10*min : 0;
+            journal.add(new Sample(t,level,source,310,3900,0,0,i==0,Sample.UNLOCKED),stats,
+                    stats.record(t,i*min,i*min-asleep,i==0 ? "开启记录" : "定时采样",i==0));
+        }
+        int saved = read().size();
+        AtomicReference<RecordingQuality> result = new AtomicReference<>();
+        journal.quality(day,result::set);
+        await(() -> result.get()!=null);
+        assertEquals(saved-1,result.get().automatic);
+        assertEquals(2,result.get().report.interruptions);
+        assertEquals(RecordingQuality.Evidence.SLEEP,result.get().incidents.get(0).evidence);
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("分析"); shows("按日"); click("‹"); shows("查看当天记录质量"); click("查看当天记录质量  ›");
+        shows("存在采样中断"); shows("深度休眠约 10 分钟"); shows("自动采样");
+        settleLayout(); draw("quality120");
+        ViewGroup card = (ViewGroup)find(content(),"存在采样中断").getParent();
+        QualityTimeline timeline = (QualityTimeline)card.getChildAt(2);
+        MotionEvent press = MotionEvent.obtain(0,0,MotionEvent.ACTION_DOWN,timeline.getWidth()*.52f,5,0);
+        try { assertTrue(timeline.onTouchEvent(press)); } finally { press.recycle(); }
+        assertNull(find(content(),"点按或拖动色条"));
+        click("续航回测"); shows("平均绝对误差"); shows("充满所需时间"); settleLayout(); draw("backtest120");
+        click("回测和校准规则");
+        AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(shadowOf(dialog).getMessage().toString().contains("至少 8 组"));
+        dialog.dismiss();
+        screen.recreate(); shows("平均绝对误差");
+        screen.get().onBackPressed(); shows("存在采样中断");
+        click("后台记录设置"); shows("电池优化"); screen.get().onBackPressed(); shows("存在采样中断");
+        click("›"); shows("还没有可分析的间隔");
+        screen.get().onBackPressed(); shows("按日"); shows("中断 2 次");
+        assertEquals(saved,read().size());
+        assertFalse(RecorderService.running());
+        journal.clear(); read();
+        AtomicReference<ForecastReview> cleared = new AtomicReference<>();
+        journal.review(cleared::set);
+        await(() -> cleared.get()!=null);
+        assertTrue(cleared.get().hour.trials.isEmpty());
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w320dp-h640dp-night-xhdpi")
+    public void qualityOnCompactDeviceKeepsOldReadingsUnknownAndReturnsToSettings() throws Exception {
+        RuntimeEnvironment.setFontScale(1.5f);
+        long t = yesterday().from+5*Analysis.HOUR;
+        journal.add(videoSample(t,80,true)); journal.add(videoSample(t+min,79,false));
+        read();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        screen.get().navigate(4); click("记录质量"); shows("自动采样"); click("‹");
+        shows("2 条旧版或导入读数来源未知"); shows("采样间隔正常");
+        settleLayout(); draw("quality-dark120");
+        click("如何读这张图？"); ShadowAlertDialog.getLatestAlertDialog().dismiss();
+        screen.get().onBackPressed(); shows("本机数据"); click("续航回测"); shows("暂无可对照的充满记录");
+        screen.get().onBackPressed(); shows("本机数据"); screen.get().onBackPressed(); shows("电池温度");
+    }
+
+    @Test public void quickReadingHistoryAndServiceStopsHaveDifferentSources() throws Exception {
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(),0,1);
+            long started = read().get(0).time;
+            // 模拟计时只推进 Android 运行时间。落库还要求墙钟时间戳严格递增。
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(3));
+            await(() -> System.currentTimeMillis() > started);
+            RecorderService.checkpoint();
+            List<Sample> saved = read();
+            assertEquals(2, saved.size());
+            await(() -> System.currentTimeMillis() > saved.get(1).time);
+            RecorderService.stopRecording(app);
+            assertEquals(3, read().size());
+            SQLiteDatabase db = journal.getReadableDatabase();
+            assertEquals(0, db.compileStatement("SELECT SUM(automatic) FROM reading").simpleQueryForLong());
+            assertEquals(RecordingQuality.MANUAL, db.compileStatement("SELECT marker FROM reading ORDER BY rowid DESC LIMIT 1").simpleQueryForLong());
+        } finally { service.onDestroy(); }
+    }
+
+    @Test public void duplicateUiChecksDoNotCreateAutoSamplesOrMaskAPowerChange() throws Exception {
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(),0,1);
+            assertEquals(1, read().size());
+            for (int i=0;i<8;i++) RecorderService.checkpoint();
+            assertEquals(1,read().size());
+            app.sendStickyBroadcast(reading(74,1));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertTrue(read().get(1).plugged());
+            assertEquals(1,journal.getReadableDatabase().compileStatement("SELECT COUNT(*) FROM reading WHERE automatic=1").simpleQueryForLong());
+        } finally { service.onDestroy(); }
+    }
+
     @Test public void missingDeviceAndScaledReadings() {
         assertNull(Battery.from(app, null, true));
         assertNull(Battery.from(app, reading(120, 0), true));
@@ -636,6 +735,12 @@ public class AndroidTest {
         assertEquals(1, db.compileStatement("SELECT recovered FROM foreground").simpleQueryForLong());
         assertTrue(history().isEmpty());
     }
+    private void oldReadingTable(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE old_reading AS SELECT " + Journal.FIELDS + " FROM reading");
+        db.execSQL("DROP TABLE reading");
+        db.execSQL("ALTER TABLE old_reading RENAME TO reading");
+        db.execSQL("CREATE INDEX reading_time ON reading(time)");
+    }
     @Test public void versionThreeKeepsBatteryAndAppTimeAndAddsBoundedLocalHistory() throws Exception {
         long now = System.currentTimeMillis();
         journal.add(videoSample(now - min, 78, true));
@@ -643,12 +748,13 @@ public class AndroidTest {
         SQLiteDatabase db = journal.getWritableDatabase();
         db.execSQL("INSERT INTO foreground VALUES(?,?,?,0)", new Object[]{now-min, now, "example.keep"});
         db.execSQL("DROP TABLE sampling_event");
+        oldReadingTable(db);
         db.setVersion(3);
         journal.close();
         assertEquals(78, read().get(0).level);
         assertTrue(history().isEmpty());
         db = journal.getWritableDatabase();
-        assertEquals(4, db.getVersion());
+        assertEquals(5, db.getVersion());
         assertEquals("example.keep", db.compileStatement("SELECT pkg FROM foreground").simpleQueryForString());
         db.execSQL("INSERT INTO sampling_event VALUES(?, 'expired')", new Object[]{now - 8*Analysis.DAY});
         journal.event("retained");
@@ -919,6 +1025,12 @@ public class AndroidTest {
         } finally { service.onDestroy(); }
         assertFalse(RecorderService.running());
     }
+    private boolean guardReplaced(ScheduledAlarm fired) {
+        // 后台线程触发时会撤下旧任务再登记新任务。每轮只读取一次，避免两次查询之间
+        // 正好清掉旧监听器，导致测试解引用空值；仍须确认唯一的新任务已经重新安排。
+        ScheduledAlarm current = guard();
+        return current != null && current.onAlarmListener != fired.onAlarmListener;
+    }
     private ScheduledAlarm guard() {
         ScheduledAlarm found = null;
         for (ScheduledAlarm alarm : shadowOf(app.getSystemService(AlarmManager.class)).getScheduledAlarms()) {
@@ -986,7 +1098,7 @@ public class AndroidTest {
             ShadowSystemClock.simulateDeepSleep(java.time.Duration.ofMillis(15*min));
             shadowOf(app.getSystemService(KeyguardManager.class)).setKeyguardLocked(true);
             shadowOf(app.getSystemService(AlarmManager.class)).fireAlarm(first);
-            await(() -> guard() != null && guard().onAlarmListener != first.onAlarmListener);
+            await(() -> guardReplaced(first));
             assertEquals(2, read().size());
             assertTrue(RecorderService.diagnostics().contains("（系统兜底）"));
             assertTrue(RecorderService.diagnostics().contains("深度休眠约 17 分钟"));
@@ -1009,7 +1121,7 @@ public class AndroidTest {
             assertTrue(read().isEmpty());
             ScheduledAlarm old = guard();
             shadowOf(app.getSystemService(AlarmManager.class)).fireAlarm(old);
-            await(() -> guard() != null && guard().onAlarmListener != old.onAlarmListener);
+            await(() -> guardReplaced(old));
             assertTrue(RecorderService.diagnostics().contains("未取得有效读数"));
             app.sendStickyBroadcast(reading(74, 0));
             shadowOf(Looper.getMainLooper()).idle();
@@ -1135,6 +1247,7 @@ public class AndroidTest {
             assertEquals(2, sessions.size());
             assertNull(new RuntimeForecast(sessions.get(0)).primary(rows.get(2)));
             assertTrue(history().contains("写入恢复，已另起一段"));
+            assertEquals(RecordingQuality.WRITE_ERROR,db.compileStatement("SELECT marker FROM reading ORDER BY rowid LIMIT 1 OFFSET 1").simpleQueryForLong());
         } finally { db.execSQL("DROP TRIGGER reject_power"); }
     }
 
@@ -1468,12 +1581,14 @@ public class AndroidTest {
         read();
         SQLiteDatabase db = journal.getWritableDatabase();
         db.execSQL("INSERT INTO foreground VALUES(?,?,?,0)", new Object[]{now - 5 * min, now - 2 * min, "example.keep"});
-        assertEquals(4, db.getVersion());
+        oldReadingTable(db);
+        db.setVersion(4);
         journal.close();
         RecorderService.prefs(app).edit().putInt("design", 4800).putInt("alertTarget", 85)
                 .putBoolean("chargeSamplingGuard", true).commit();
         screen = Robolectric.buildActivity(MainActivity.class).setup();
         shows("74%");
+        assertEquals(5, journal.getReadableDatabase().getVersion());
         assertEquals(4800, screen.get().design());
         assertEquals(85, RecorderService.alertTarget(app));
         assertEquals(1, inventory().spans);
@@ -1686,6 +1801,8 @@ public class AndroidTest {
         screen = Robolectric.buildActivity(MainActivity.class).setup();
         shows("74%"); draw("recorded");
         click("趋势"); shows("有效采样"); click("6 小时"); shows("301"); assertTrue(find(content(), "6 小时").isSelected()); draw("chart");
+        touchChart(trend(),MotionEvent.ACTION_DOWN,trend().getWidth()*.7f);
+        draw("cursor120");
         click("日记"); shows("放电  88%"); draw("diary");
         click("充电"); await(() -> find(content(), "放电  88%") == null);
         click("健康"); shows("96.0%"); shows("4800 mAh"); shows("已得到首个估算值"); draw("capacity");
@@ -2012,7 +2129,7 @@ public class AndroidTest {
                 int level = 95;
                 for (int i = 0; i < 96; i++) {
                     boolean lit = i >= 32 && i < 40 + (d+7)%5;
-                    db.execSQL("INSERT INTO reading VALUES (?,?,?,?,?,?,?,?,?)", new Object[]{
+                    db.execSQL("INSERT INTO reading (" + Journal.FIELDS + ") VALUES (?,?,?,?,?,?,?,?,?)", new Object[]{
                             start + i*15*min,level,0,310,3900,0,0,i==0 ? 1 : 0,lit ? Sample.UNLOCKED : Sample.OFF});
                     if (lit) level -= d < 0 ? 2 : 3;
                     else if (i%8 == 0 || d==6 && i<28 && i%2==0) level--;
@@ -2340,6 +2457,7 @@ public class AndroidTest {
         long t = day.from + 9*Analysis.HOUR;
         SQLiteDatabase db = journal.getWritableDatabase();
         try {
+            oldReadingTable(db);
             db.execSQL("DROP TABLE legacy_gap");
             db.execSQL("DROP TABLE sampling_event");
             db.execSQL("DROP TABLE foreground");

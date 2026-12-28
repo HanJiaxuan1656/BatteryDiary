@@ -163,6 +163,9 @@ public final class RecorderService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        stats.boot = RecordingQuality.bootCount(this);
+        stats.startMarker = intent == null ? RecordingQuality.RESTART
+                : needsResume(this) ? RecordingQuality.RESUME : RecordingQuality.NONE;
         active = this;
         prefs(this).edit().putBoolean(RESUMABLE, true).apply();
         try {
@@ -171,6 +174,8 @@ public final class RecorderService extends Service {
         } catch (RuntimeException unsupported) {
             appOps = null; // Permission is also checked on each unlocked sample.
         }
+        // 未能注册撤权监听时，必须保留每条读数的授权检查，不能应用息屏优化。
+        stats.permissionWatched = appOps != null;
         String reason = intent == null ? "系统重建" : "开启记录";
         Journal.get(this).event(reason + (prefs(this).getBoolean(CHARGE_GUARD_KEY, false) ? " · 充电加强已开启" : ""));
         sample(reason, null, true);
@@ -215,8 +220,13 @@ public final class RecorderService extends Service {
         Sample s = battery.value;
         if (!s.plugged()) awaitingUnplug = false; // The sticky state caught up.
         // 只有定时任务可以越过刚保存的界面读数。重复电池广播不应推迟兜底闹钟。
-        boolean recorded = checkpoint ? last == null || s.time > last.time : Analysis.shouldRecord(last, s)
+        boolean candidate = checkpoint ? last == null || s.time > last.time : Analysis.shouldRecord(last, s)
                 || (due && s.time > last.time);
+        // 快速前后台切换、切入分析页经常在同一秒连续触发现场保存。只合并同状态的
+        // 界面读数；自动采样、开停、读写异常后的重试和任何状态变化都不能跳过。
+        boolean duplicate = candidate && checkpoint && "界面切换".equals(source) && last != null
+                && !Analysis.shouldRecord(last, s) && stats.canMergeCheckpoint(SystemClock.elapsedRealtime());
+        boolean recorded = candidate && !duplicate;
         if (recorded) {
             save(s, source, checkpoint);
             last = s;
@@ -236,6 +246,8 @@ public final class RecorderService extends Service {
     private void save(Sample s, String source, boolean checkpoint) {
         SamplingStats.Reading stamp = stats.record(s.time, SystemClock.elapsedRealtime(),
                 SystemClock.uptimeMillis(), source, checkpoint);
+        if (stopped) stamp.marker = prefs(this).getBoolean(RESUMABLE, false)
+                ? RecordingQuality.FINISHED : RecordingQuality.MANUAL;
         Journal.get(this).add(s, stats, stamp);
     }
 

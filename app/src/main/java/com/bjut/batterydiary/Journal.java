@@ -21,7 +21,8 @@ import java.util.function.Function;
 
 /** Single FIFO for reads and writes; record callbacks always run on the main thread. */
 final class Journal extends SQLiteOpenHelper {
-    private static final int VERSION = 4;
+    private static final int VERSION = 5;
+    static final String FIELDS = "time,level,source,temp,mv,ua,uah,boundary,screen";
     static final int MAX_EVENTS = 2048;
     private static Journal instance;
     static synchronized Journal get(Context c) {
@@ -34,6 +35,7 @@ final class Journal extends SQLiteOpenHelper {
     private final UsageCapture capture;
     private final Context applicationContext;
     private long prunedAt;
+    private ForecastReview review; // 仅日记线程持有，缓存汇总，不保留整周原始读数。
     Runnable listener;
     boolean error;
     private final Runnable written = () -> {
@@ -74,6 +76,13 @@ final class Journal extends SQLiteOpenHelper {
         }
         if (from < 4 && to >= 4) {
             db.execSQL("CREATE TABLE sampling_event (time INTEGER NOT NULL, detail TEXT NOT NULL)");
+        }
+        if (from < 5 && to >= 5) {
+            // 追加可空列，不重建表，保留 legacy_gap 引用的 rowid。旧读数来源不可推测。
+            db.execSQL("ALTER TABLE reading ADD COLUMN automatic INTEGER");
+            db.execSQL("ALTER TABLE reading ADD COLUMN boot INTEGER");
+            db.execSQL("ALTER TABLE reading ADD COLUMN marker INTEGER");
+            db.execSQL("ALTER TABLE reading ADD COLUMN sleep_ms INTEGER");
         }
     }
 
@@ -131,14 +140,17 @@ final class Journal extends SQLiteOpenHelper {
                     ? new Sample(reading.time, reading.level, reading.source, reading.temperature,
                             reading.millivolts, reading.microamps, reading.microampHours, true, reading.screen)
                     : reading;
-            db.execSQL("INSERT INTO reading VALUES (?,?,?,?,?,?,?,?,?)", new Object[]{
+            RecordingQuality.Trace trace = stats == null ? null : stats.trace(stamp);
+            db.execSQL("INSERT INTO reading (" + FIELDS + ",automatic,boot,marker,sleep_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", new Object[]{
                     s.time, s.level, s.source, s.temperature, s.millivolts, s.microamps,
-                    s.microampHours, s.boundary ? 1 : 0, s.screen});
+                    s.microampHours, s.boundary ? 1 : 0, s.screen, trace == null ? null : trace.automatic ? 1 : 0,
+                    trace == null ? null : trace.boot, trace == null ? null : trace.marker,
+                    trace == null || trace.asleep < 0 ? null : trace.asleep});
             if (stats != null) {
                 String event = stats.saved(stamp, s.plugged(), System.currentTimeMillis());
                 if (event != null) appendEvent(s.time, event);
             }
-            capture.record(db, s);
+            capture.record(db, s, stats != null && stats.permissionWatched);
         });
     }
 
@@ -156,6 +168,7 @@ final class Journal extends SQLiteOpenHelper {
             capture.reset();
             db.beginTransaction();
             try {
+                review = null;
                 db.delete("reading", null, null);
                 db.delete("foreground", null, null);
                 db.delete("legacy_gap", null, null);
@@ -196,26 +209,32 @@ final class Journal extends SQLiteOpenHelper {
     // 才能识别横跨整天的中断。补录的 24 小时上限只限制应用事件查询，不限制缺口统计。
     // 普通趋势、CSV 和备份仍然严格按请求范围读取，不带额外端点。
     private List<Sample> reportReadings(SQLiteDatabase db, long from, long to) {
+        return reportReadings(db, from, to, null);
+    }
+    private List<Sample> reportReadings(SQLiteDatabase db, long from, long to, List<RecordingQuality.Trace> traces) {
         long now = System.currentTimeMillis();
         String left = Long.toString(from - Analysis.MAX_GAP);
         String right = Long.toString(Math.min(now, to + Analysis.MAX_GAP));
         // 直接按时间索引各取一条。部分 SQLite 环境对双端范围的 MIN(time) 会返回空值，
         // 使跨越整个统计窗口的中断丢失右端点。外层仍按写入顺序，不能重排时钟回拨的记录。
-        String sql = "SELECT * FROM reading WHERE time BETWEEN "
+        String sql = "SELECT " + FIELDS + (traces == null ? "" : ",automatic,boot,marker,sleep_ms")
+                + " FROM reading WHERE time BETWEEN "
                 + "COALESCE((SELECT time FROM reading WHERE time < ? ORDER BY time DESC LIMIT 1), ?) AND "
                 + "COALESCE((SELECT time FROM reading WHERE time > ? AND time <= ? ORDER BY time LIMIT 1), ?) ORDER BY rowid";
-        return readRows(db, sql, new String[]{left, left, right, Long.toString(now), right}, Integer.MAX_VALUE);
+        return readRows(db, sql, new String[]{left, left, right, Long.toString(now), right}, Integer.MAX_VALUE, traces);
     }
     private List<Sample> readings(SQLiteDatabase db, long from, long to, int limit) {
-        return readRows(db, "SELECT * FROM reading WHERE time BETWEEN ? AND ? ORDER BY rowid",
-                new String[]{Long.toString(from), Long.toString(to)}, limit);
+        return readRows(db, "SELECT " + FIELDS + " FROM reading WHERE time BETWEEN ? AND ? ORDER BY rowid",
+                new String[]{Long.toString(from), Long.toString(to)}, limit, null);
     }
-    private List<Sample> readRows(SQLiteDatabase db, String sql, String[] bounds, int limit) {
+    private List<Sample> readRows(SQLiteDatabase db, String sql, String[] bounds, int limit, List<RecordingQuality.Trace> traces) {
         List<Sample> rows = new ArrayList<>();
         try (Cursor c = db.rawQuery(sql, bounds)) {
             if (c.getCount() > limit) throw new SQLiteException("Too many readings for one archive");
             while (c.moveToNext()) {
                 rows.add(sample(c, 0));
+                if (traces != null) traces.add(c.isNull(9) ? null : new RecordingQuality.Trace(c.getInt(9) != 0,
+                        c.getInt(10), c.getInt(11), c.isNull(12) ? -1 : c.getLong(12)));
             }
         }
         return rows;
@@ -273,6 +292,7 @@ final class Journal extends SQLiteOpenHelper {
                             || DiaryInventory.of(archive).latest < now - 30 * Analysis.DAY) {
                         throw new SQLiteException("Restore preview expired");
                     }
+                    review = null;
                     db.delete("reading", null, null);
                     db.delete("foreground", null, null);
                     db.delete("legacy_gap", null, null);
@@ -298,7 +318,7 @@ final class Journal extends SQLiteOpenHelper {
         });
     }
     private static void insertArchive(SQLiteDatabase db, DiaryArchive archive) {
-        try (SQLiteStatement insert = db.compileStatement("INSERT INTO reading VALUES (?,?,?,?,?,?,?,?,?)")) {
+        try (SQLiteStatement insert = db.compileStatement("INSERT INTO reading (" + FIELDS + ") VALUES (?,?,?,?,?,?,?,?,?)")) {
             for (Sample s : archive.rows) {
                 insert.bindLong(1, s.time); insert.bindLong(2, s.level); insert.bindLong(3, s.source);
                 insert.bindLong(4, s.temperature); insert.bindLong(5, s.millivolts); insert.bindLong(6, s.microamps);
@@ -367,7 +387,25 @@ final class Journal extends SQLiteOpenHelper {
             } catch (SQLiteException e) { main.post(() -> callback.accept(null)); }
         });
     }
+    PageRead quality(UsageReport.Range day, Consumer<RecordingQuality> callback) {
+        return query(db -> {
+            List<RecordingQuality.Trace> traces = new ArrayList<>();
+            List<Sample> rows = reportReadings(db, day.from, day.to, traces);
+            return new RecordingQuality(day, rows, traces, spans(db, day, true));
+        }, callback);
+    }
+    private ForecastReview review(SQLiteDatabase db, long now, boolean refresh) {
+        if (review == null || now < review.asOf || now - review.asOf >= (refresh ? MIN_REVIEW_AGE : 6 * Analysis.HOUR)) {
+            review = new ForecastReview(readings(db, now - 7 * Analysis.DAY, now, Integer.MAX_VALUE), now);
+        }
+        return review;
+    }
+    private static final long MIN_REVIEW_AGE = Analysis.MINUTE;
+    PageRead review(Consumer<ForecastReview> callback) {
+        return query(db -> review(db, System.currentTimeMillis(), true), callback);
+    }
     static final class Overview {
+        double factor = 1;
         final List<Sample> recent;
         final UsageReport today, night;
         final long lastSaved;
@@ -388,6 +426,7 @@ final class Journal extends SQLiteOpenHelper {
     PageRead overview(long window, Consumer<Overview> callback) {
         UsageReport.Range day = new UsageReport.Range(null, UsageReport.DAY, System.currentTimeMillis(),
                 ZoneId.systemDefault(), NightSettings.read(applicationContext));
+        boolean recording = RecorderService.running();
         // 自定义时段可能从凌晨或白天开始，不能因此少取今天零点后的读数。
         long from = Math.min(day.to - window, Math.min(day.from, day.lastNight().from));
         return query(db -> {
@@ -402,7 +441,10 @@ final class Journal extends SQLiteOpenHelper {
                     break;
                 }
             }
-            return new Overview(rows, day, window, recovered);
+            Overview home = new Overview(rows, day, window, recovered);
+            // 只在用户打开概览时按需更新；不从记录服务启动回测或设置定时任务。
+            if (recording) home.factor = review(db, day.to, false).factor;
+            return home;
         }, callback);
     }
     private List<UsageReport.Span> spans(SQLiteDatabase db, UsageReport.Range range, boolean onlyRecovered) {
@@ -448,7 +490,8 @@ final class Journal extends SQLiteOpenHelper {
         long from = Math.max(range.from, System.currentTimeMillis() - 7 * Analysis.DAY);
         List<LegacyGap> gaps = new ArrayList<>();
         // Require both original rows inside the confirmed day. Never look outside it for system events.
-        try (Cursor c = db.rawQuery("SELECT g.end_id,a.*,b.*,(SELECT pkg FROM foreground "
+        try (Cursor c = db.rawQuery("SELECT g.end_id,a." + FIELDS.replace(",", ",a.")
+                + ",b." + FIELDS.replace(",", ",b.") + ",(SELECT pkg FROM foreground "
                 + "WHERE end_ms=a.time AND recovered=0 AND a.boundary=0 LIMIT 1) FROM legacy_gap g "
                 + "JOIN reading a ON a.rowid=g.end_id-1 JOIN reading b ON b.rowid=g.end_id "
                 + "WHERE b.time=g.end_ms AND a.time>=? AND b.time<=? ORDER BY g.end_id",

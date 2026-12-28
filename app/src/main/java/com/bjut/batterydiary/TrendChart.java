@@ -23,6 +23,7 @@ final class TrendChart extends View {
         }
         String format(double value) { return decimal(value, decimals, unit); }
     }
+    private final ChartCursor cursor = new ChartCursor(this);
     private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path line = new Path();
     private final Path charging = new Path(), discharging = new Path();
@@ -219,7 +220,8 @@ final class TrendChart extends View {
         if (interactive) {
             ink.setStrokeWidth(d); ink.setColor(muted); ink.setAlpha(100);
             if (selected >= 0) c.drawLine(px, top(), px, bottom(), ink);
-            label(c, focusLabel, right(), 14*d, Paint.Align.RIGHT, plotColor);
+            if (selected >= 0) cursor.draw(c, px, focusLabel);
+            else label(c, focusLabel, right(), 14*d, Paint.Align.RIGHT, plotColor);
         }
         ink.setStyle(Paint.Style.FILL);
         ink.setColor(surface); c.drawCircle(px, py, 5*d, ink);
@@ -270,6 +272,7 @@ final class TrendChart extends View {
 
     @Override public boolean onTouchEvent(MotionEvent e) {
         if (!isClickable()) return super.onTouchEvent(e);
+        cursor.track(e);
         int next = e.getActionMasked() == MotionEvent.ACTION_CANCEL ? -1 : nearest(e.getX());
         if (next != selected) {
             updateFocus(next);

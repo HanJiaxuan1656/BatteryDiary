@@ -31,23 +31,40 @@ import static com.bjut.batterydiary.Ui.*;
 
 public final class MainActivity extends Activity {
     static final boolean PREVIEW = "preview".equals(BuildConfig.BUILD_TYPE);
-    private static final String[] TITLES = {"电池日记", "用电趋势", "充放电日记", "电池健康", "设置", "用电分析", "后台记录设置"};
+    private static final String[] TITLES = {"电池日记", "用电趋势", "充放电日记", "电池健康", "设置", "用电分析", "后台记录设置", "记录质量", "续航回测"};
     private static final String[] TABS = {"概览", "趋势", "日记", "健康", "分析"};
     private static final int[] ICONS = {R.drawable.ic_overview, R.drawable.ic_chart,
             R.drawable.ic_journal, R.drawable.ic_health, R.drawable.ic_usage};
-    private static final int SETTINGS = 4, BACKGROUND = 6;
+    private static final int SETTINGS = 4, BACKGROUND = 6, QUALITY = 7, REVIEW = 8;
     static final int USAGE = 5;
     static final long[] WINDOWS = {6 * Analysis.HOUR, Analysis.DAY, 7 * Analysis.DAY};
     private static final int ALERT_REQUEST = 80, TRACK_REQUEST = 81, UPDATE_REQUEST = 82;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable journalChanged = this::onJournalChanged;
     private Journal.PageRead pageRead;
-    private boolean visible, settingsRunning;
+    private boolean visible, settingsRunning, entering;
+    private TextView waiting;
+    private final Runnable loading = this::showLoading;
+    private void showLoading() {
+        if (!visible || body.getChildCount() > 0) return;
+        waiting = ui.note("正在读取本机记录…");
+        waiting.setGravity(Gravity.CENTER);
+        waiting.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        ui.add(body, waiting, 32);
+    }
     private int[] offsets = new int[TITLES.length];
     private int restoreY = -1;
     private final Runnable liveRefresh = new Runnable() {
         @Override public void run() {
-            if (!visible || pages == null || pages.live == null) return;
+            if (!visible) return;
+            // 当后台不再写入时也要让状态从正常变为延迟/中断；只看内存中的自动保存时间，
+            // 不重新查日记，不读传感器，离开页面或停录后不再刷新。
+            if (page == QUALITY && status != null) {
+                Ui.update(status, needsResume(MainActivity.this) ? "上次记录已中断" : recordingStatus());
+                if (running()) handler.postDelayed(this, 5000);
+                return;
+            }
+            if (pages == null || pages.live == null) return;
             if (status != null) Ui.update(status, getString(R.string.sampling_status, recordingStatus()));
             pages.live.accept(Battery.read(MainActivity.this, false));
             handler.postDelayed(this, 5000);
@@ -63,7 +80,8 @@ public final class MainActivity extends Activity {
     private UpdateController updates;
     private DiaryFiles files;
     private UsagePage usage;
-    private int page, previous, guideFrom, request;
+    private int page, previous, guideFrom, request, qualityFrom, reviewFrom;
+    private java.time.LocalDate qualityDate;
     int metric, window = 1, filter, limit = 30;
     boolean readingsOpen;
     long trendFrom, trendTo;
@@ -73,6 +91,9 @@ public final class MainActivity extends Activity {
         if (state != null) {
             page = state.getInt("page"); previous = state.getInt("previous");
             guideFrom = state.getInt("guideFrom");
+            qualityFrom = state.getInt("qualityFrom");
+            reviewFrom = state.getInt("reviewFrom");
+            if (state.containsKey("qualityDate")) qualityDate = java.time.LocalDate.ofEpochDay(state.getLong("qualityDate"));
             metric = state.getInt("metric"); window = state.getInt("window"); filter = state.getInt("filter");
             limit = state.getInt("diaryLimit", 30);
             readingsOpen = state.getBoolean("readingsOpen");
@@ -100,13 +121,13 @@ public final class MainActivity extends Activity {
             });
         }
         header = ui.row();
-        ui.pad(header, 20, 12);
+        ui.pad(header, 18, 7);
         ui.add(root, header, 0);
         scroll = new ScrollView(this) {
             @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
                 super.onLayout(changed, l, t, r, b);
                 // 等异步查询返回并测量完内容，再恢复阅读位置；空白过渡帧不能消耗这个位置。
-                if (restoreY >= 0 && body.getChildCount() > 0) {
+                if (restoreY >= 0 && body.getChildCount() > 0 && waiting == null) {
                     scrollTo(0, restoreY);
                     restoreY = -1;
                 }
@@ -138,6 +159,9 @@ public final class MainActivity extends Activity {
         out.putLong("trendTo", trendTo);
         out.putInt("page", page); out.putInt("previous", previous);
         out.putInt("guideFrom", guideFrom);
+        out.putInt("qualityFrom", qualityFrom);
+        out.putInt("reviewFrom", reviewFrom);
+        if (qualityDate != null) out.putLong("qualityDate", qualityDate.toEpochDay());
         out.putInt("metric", metric); out.putInt("window", window); out.putInt("filter", filter);
     }
     @Override protected void onStart() {
@@ -161,6 +185,10 @@ public final class MainActivity extends Activity {
         ++request;
         if (pageRead != null) pageRead.cancel();
         handler.removeCallbacks(liveRefresh);
+        handler.removeCallbacks(loading);
+        body.animate().cancel();
+        body.setAlpha(1f);
+        body.setTranslationY(0);
         updates.stop();
         super.onStop();
     }
@@ -179,6 +207,8 @@ public final class MainActivity extends Activity {
     }
     @Override public void onBackPressed() {
         if (page == BACKGROUND) navigate(guideFrom, true);
+        else if (page == QUALITY) navigate(qualityFrom, true);
+        else if (page == REVIEW) navigate(reviewFrom, true);
         else if (page == SETTINGS) navigate(previous, true);
         else if (page == USAGE && usage.fromReport()) usage.returnToReport();
         else if (page != 0) navigate(0);
@@ -194,8 +224,9 @@ public final class MainActivity extends Activity {
         offsets[page] = readingPosition();
         restoreY = resumePosition ? offsets[next] : 0;
         if (next == BACKGROUND) guideFrom = page;
-        if (next == SETTINGS && page != BACKGROUND) previous = page;
+        if (next == SETTINGS && page != BACKGROUND && page != QUALITY && page != REVIEW) previous = page;
         if (next == USAGE) checkpoint();
+        entering = page != next;
         page = next;
         body.removeAllViews();
         chrome();
@@ -233,7 +264,7 @@ public final class MainActivity extends Activity {
 
     private void chrome() {
         header.removeAllViews();
-        boolean subpage = page == SETTINGS || page == BACKGROUND;
+        boolean subpage = page == SETTINGS || page >= BACKGROUND;
         if (subpage) header.addView(headerButton(R.drawable.ic_back, "返回", this::onBackPressed));
         TextView title = ui.text(page == 0 ? getString(R.string.app_name) : TITLES[page], 25, ui.ink, true);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
@@ -273,12 +304,14 @@ public final class MainActivity extends Activity {
 
     private void onJournalChanged() {
         // 这些页面没有历史曲线。常规写入不能打断设置交互，服务启停仍需同步开关。
-        if (page == BACKGROUND || (page == SETTINGS && settingsRunning == running())) return;
+        if (page == BACKGROUND || page == REVIEW || (page == SETTINGS && settingsRunning == running())) return;
         reload(false);
     }
 
     /** Ignore stale reads after switching tabs or stopping the activity. */
     void reload(boolean resetScroll) {
+        handler.removeCallbacks(loading);
+        if (waiting != null) { body.removeView(waiting); waiting = null; }
         int key = ++request;
         if (pageRead != null) pageRead.cancel();
         handler.removeCallbacks(liveRefresh);
@@ -289,17 +322,33 @@ public final class MainActivity extends Activity {
             body.removeAllViews();
             if (page == BACKGROUND) new BackgroundGuide(this, ui).render(body);
             else settings();
+            transition();
+            return;
+        }
+        if (body.getChildCount() == 0) handler.postDelayed(loading, 180);
+        if (page == QUALITY) {
+            pages = null;
+            UsageReport.Range day = new UsageReport.Range(qualityDate, UsageReport.DAY, System.currentTimeMillis(),
+                    java.time.ZoneId.systemDefault());
+            pageRead = journal.quality(day, data -> {
+                if (key != request || !preparePage(data != null)) return;
+                status = new QualityPage(this, ui).render(body, data);
+                liveRefresh.run();
+            });
+            return;
+        }
+        if (page == REVIEW) {
+            pages = null;
+            pageRead = journal.review(data -> {
+                if (key != request || !preparePage(data != null)) return;
+                new QualityPage(this, ui).review(body, data);
+            });
             return;
         }
         if (page == USAGE) {
             pages = null;
             pageRead = journal.usage(usage.range(), (report, daily, weekly, unavailable) -> {
-                if (key != request) return;
-                body.removeAllViews();
-                if (report == null || journal.error) {
-                    ui.add(body, ui.note("无法读取用电记录，请检查剩余存储空间。"), 8);
-                    if (report == null) return;
-                }
+                if (key != request || !preparePage(report != null)) return;
                 usage.render(body, report, daily, weekly, unavailable);
             });
             return;
@@ -313,7 +362,7 @@ public final class MainActivity extends Activity {
                 }
                 if (needsResume(this)) resumeCard(data.lastSaved);
                 pages = new Pages(this, ui, body, data.recent);
-                pages.overview(data.today, data.night, usage::openToday);
+                pages.overview(data.today, data.night, usage::openToday, data.factor);
                 liveRefresh.run();
             });
             return;
@@ -342,11 +391,27 @@ public final class MainActivity extends Activity {
             pages.trends();
         });
     }
+    private void transition() {
+        if (!entering) return;
+        entering = false;
+        body.animate().cancel();
+        body.setTranslationY(0);
+        body.setAlpha(1f);
+        if (!visible || !android.animation.ValueAnimator.areAnimatorsEnabled()) return;
+        body.setAlpha(.82f);
+        body.setTranslationY(ui.dp(6));
+        body.animate().translationY(0).alpha(1f).setDuration(155).start();
+    }
     private boolean preparePage(boolean available) {
+        handler.removeCallbacks(loading);
+        waiting = null;
         body.removeAllViews();
+        transition();
         pages = null;
         if (!available || journal.error) {
-            ui.add(body, ui.text("本地记录读写失败，请检查剩余存储空间。", 14, ui.danger, false), 8);
+            LinearLayout error = ui.card(body, 8);
+            ui.add(error, ui.text("本地记录读写失败，请检查剩余存储空间。", 14, ui.danger, false), 0);
+            actionRow(error, "重新读取", ui.green, () -> reload(false));
         }
         return available;
     }
@@ -420,6 +485,16 @@ public final class MainActivity extends Activity {
         }
     }
 
+    void quality(java.time.LocalDate date) {
+        qualityDate = date == null || date.equals(java.time.LocalDate.now()) ? null : date;
+        if (page == QUALITY) { changePeriod(0); return; }
+        qualityFrom = page;
+        navigate(QUALITY);
+    }
+    void forecastReview() {
+        reviewFrom = page;
+        navigate(REVIEW);
+    }
     void backgroundSettings() { navigate(BACKGROUND); }
     void editNight() { new NightSettings(ui).show(() -> reload(false)); }
     void samplingDiagnostics() { new BackgroundGuide(this, ui).diagnostics(page != BACKGROUND); }
@@ -463,13 +538,17 @@ public final class MainActivity extends Activity {
             actionRow(box, "后台采样诊断", ui.green, this::samplingDiagnostics);
         } else if (running()) {
             ui.divider(box);
-            LinearLayout hint = ui.row();
+            LinearLayout hint = ui.compact ? ui.column() : ui.row();
             status = ui.text(getString(R.string.sampling_status, recordingStatus()), 13, ui.ink, true);
-            ui.pad(status, 0, 15);
+            ui.pad(status, 0, 10);
+            status.setMinHeight(ui.dp(44));
+            status.setGravity(Gravity.CENTER_VERTICAL);
             ui.action(status, 0, 10, this::samplingDiagnostics);
-            ui.weight(hint, status);
+            if (ui.compact) ui.add(hint, status, 0); else ui.weight(hint, status);
             TextView guide = ui.text("检查后台设置  ›", 14, ui.green, true);
-            ui.pad(guide, 0, 15);
+            ui.pad(guide, 0, 10);
+            guide.setMinHeight(ui.dp(44));
+            guide.setGravity(Gravity.CENTER_VERTICAL);
             ui.action(guide, 0, 10, this::backgroundSettings);
             hint.addView(guide);
             ui.add(box, hint, 0);
@@ -497,14 +576,16 @@ public final class MainActivity extends Activity {
     }
     private void toggle(LinearLayout box, int resource, String title, String detail, boolean checked, Runnable click) {
         LinearLayout row = ui.row();
-        ui.pad(row, 0, 12);
+        ui.pad(row, 0, page == 0 ? 8 : 12);
         ImageView icon = ui.icon(resource, ui.green, 8);
         icon.setBackground(ui.shape(ui.mint, 14));
         row.addView(icon, ui.dp(38), ui.dp(38));
         LinearLayout copy = ui.column();
         ui.pad(copy, 10, 0);
         ui.add(copy, ui.text(title, 15, ui.ink, true), 0);
-        ui.add(copy, ui.text(detail, 12, ui.muted, false), 4);
+        if (page != 0 || resource != R.drawable.ic_bell || preferences.getBoolean(ALERT_KEY, false) && !checked) {
+            ui.add(copy, ui.text(detail, 12, ui.muted, false), 3);
+        }
         ui.weight(row, copy);
         Switch control = new Switch(this);
         control.setChecked(checked);
@@ -550,6 +631,10 @@ public final class MainActivity extends Activity {
         section("本机数据", 18);
         LinearLayout data = ui.card(body, 8);
         ui.pad(data, 18, 6);
+        actionRow(data, "记录质量", ui.green, () -> quality(null));
+        ui.divider(data);
+        actionRow(data, "续航回测", ui.green, this::forecastReview);
+        ui.divider(data);
         actionRow(data, "导出与备份", ui.green, files::menu);
         ui.divider(data);
         actionRow(data, "清空电池日记", ui.danger, () -> new AlertDialog.Builder(this)
