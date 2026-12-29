@@ -187,4 +187,23 @@ public class QualityTest {
         assertTrue(review.hour.trials.isEmpty());
         assertTrue("reads: "+reads[0], reads[0] < samples.size()*100);
     }
+
+    @Test public void unknownBoundariesRemainVisibleAndClipToTheSelectedDay() {
+        List<Sample> rows = Arrays.asList(p(-5),p(10,83,0,true),p(11),p(90,83,0,true),p(91),
+                new Sample(START+91*MINUTE+58474,83,0,310,3950,0,0,true,Sample.UNLOCKED),p(93));
+        RecordingQuality q = new RecordingQuality(DAY_RANGE,rows,Collections.nCopies(rows.size(),null),Collections.emptyList());
+        checkTimeline(q);
+        assertEquals(3,q.report.boundaryCount);
+        assertEquals(89*MINUTE+58474,q.report.boundaryTime);
+        assertEquals(3,q.incidents.size());
+        for (Span s : q.incidents) {
+            assertEquals(State.BLANK,s.state);
+            assertEquals(Evidence.UNKNOWN,s.evidence);
+        }
+        assertEquals(0,q.beforeFirst);
+        assertEquals(147*MINUTE,q.afterLast);
+        assertEquals(0,q.report.interruptions);
+        assertEquals(100,q.report.recordingCoverage(),.001);
+        assertTrue(q.report.coverage()<2);
+    }
 }

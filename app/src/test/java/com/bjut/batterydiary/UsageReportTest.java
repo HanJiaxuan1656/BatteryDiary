@@ -358,4 +358,17 @@ public class UsageReportTest {
         assertEquals(4*MINUTE,video.used);
         assertEquals(2,video.drop,.0001);
     }
+
+    @Test public void midnightIsAnIntervalEndButNotYesterdaysLastSample() {
+        long midnight = ZERO + Analysis.DAY;
+        List<Sample> rows = Arrays.asList(on(midnight-MINUTE,72),on(midnight,71),on(midnight+MINUTE,70));
+        UsageReport past = summary(new Range(DATE,DAY,midnight+MINUTE,ZONE),rows);
+        UsageReport live = summary(new Range(null,DAY,midnight+MINUTE,ZONE),rows);
+        assertEquals(midnight-MINUTE,past.lastSample);
+        assertEquals(midnight+MINUTE,live.lastSample);
+        assertEquals(MINUTE,past.total.covered);
+        assertEquals(MINUTE,live.total.covered);
+        assertEquals(2,past.total.drop+live.total.drop,.001);
+        assertEquals(midnight,summary(new Range(null,DAY,midnight,ZONE),rows).lastSample);
+    }
 }

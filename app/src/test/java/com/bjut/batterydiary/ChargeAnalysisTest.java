@@ -142,4 +142,20 @@ public class ChargeAnalysisTest {
         assertEquals(55*MINUTE,timeToFull(session,session.last));
         assertEquals(-1,timeToFull(session,ac(16,45)));
     }
+
+    @Test public void onlyGroupBriefUnchangedPointsBetweenObservedPowerTransitions() {
+        List<Sample> rows = new java.util.ArrayList<>();
+        int[] sources = {0,2,0,1,2,1};
+        long[] times = {0,5000,5014,5943,6825,6827};
+        for (int i=0;i<times.length;i++) rows.add(new Sample(DAY+times[i],22,sources[i],300,4000,0,0,false));
+        List<Session> history = sessions(rows,false,DAY+10000);
+        assertEquals(4,history.size());
+        assertEquals(2,briefSwitches(history,1));
+        assertEquals(0,briefSwitches(history,0));
+        assertEquals(3,history.get(0).samples.size());
+        rows.set(1,new Sample(DAY+5000,22,2,300,4000,0,0,true));
+        assertEquals(0,briefSwitches(sessions(rows,false,DAY+10000),1));
+        rows.set(1,new Sample(DAY+5000,23,2,300,4000,0,0,false));
+        assertEquals(0,briefSwitches(sessions(rows,false,DAY+10000),1));
+    }
 }

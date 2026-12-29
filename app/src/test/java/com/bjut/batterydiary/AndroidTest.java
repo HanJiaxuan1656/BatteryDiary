@@ -103,7 +103,7 @@ public class AndroidTest {
     }
     private List<Sample> read() throws Exception {
         AtomicReference<List<Sample>> result = new AtomicReference<>();
-        journal.load(0, result::set);
+        journal.load(0, RecorderService.prefs(app).getInt(RecorderService.DESIGN_KEY,0), result::set);
         await(() -> result.get() != null);
         return result.get();
     }
@@ -568,7 +568,7 @@ public class AndroidTest {
         editor.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
         assertEquals("02:00 – 08:00",NightSettings.read(app).label());
         AtomicReference<Journal.Overview> home = new AtomicReference<>();
-        journal.overview(6*Analysis.HOUR,home::set);
+        journal.overview(6*Analysis.HOUR,0,home::set);
         await(() -> home.get()!=null);
         assertEquals("02:00 – 08:00",home.get().night.range.schedule.label());
         assertEquals(count,read().size());
@@ -828,6 +828,7 @@ public class AndroidTest {
         assertTrue(exported.contains("连续记录未运行"));
         assertTrue(exported.contains("电池优化"));
         assertTrue(exported.indexOf("手动停止记录") < exported.indexOf("首次保存"));
+        assertTrue(exported.substring(exported.indexOf("首次保存")).contains("v" + BuildConfig.VERSION_NAME));
         assertTrue(exported.contains("手动停止记录"));
         assertFalse(exported.contains("example.private"));
         assertFalse(exported.contains(app.getPackageName()));
@@ -1490,7 +1491,7 @@ public class AndroidTest {
         assertEquals(0, r.recordingCoverage(), 0);
         AtomicReference<Journal.Overview> home = new AtomicReference<>();
         AtomicReference<Journal.Comparison> compare = new AtomicReference<>();
-        journal.overview(6*Analysis.HOUR, home::set);
+        journal.overview(6*Analysis.HOUR,0, home::set);
         journal.compare(compare::set);
         await(() -> home.get() != null && compare.get() != null);
         assertEquals(1, home.get().recent.size());
@@ -1634,7 +1635,7 @@ public class AndroidTest {
         assertTrue(done.get());
         AtomicReference<Journal.Diary> diary = new AtomicReference<>();
         AtomicReference<Analysis.Capacity> capacity = new AtomicReference<>();
-        journal.diary(false, diary::set);
+        journal.diary(false, 0, diary::set);
         journal.health(false, 5000, capacity::set);
         await(() -> diary.get() != null && capacity.get() != null, 3000);
         assertEquals(60, diary.get().sessions.size());
@@ -2345,7 +2346,7 @@ public class AndroidTest {
         journal.close();
         usageAccess(false);
         AtomicReference<Journal.Overview> home = new AtomicReference<>();
-        journal.overview(6*Analysis.HOUR, home::set);
+        journal.overview(6*Analysis.HOUR,0, home::set);
         await(() -> home.get() != null);
         UsageReport today = home.get().today;
         UsageReport analysis = report(today.range);
@@ -2655,5 +2656,70 @@ public class AndroidTest {
         assertEquals(1, db.compileStatement("SELECT COUNT(*) FROM foreground").simpleQueryForLong());
         assertEquals(min, db.compileStatement("SELECT SUM(end_ms - begin_ms) FROM foreground WHERE pkg='example.b'")
                 .simpleQueryForLong());
+    }
+
+    @Test public void unverifiedDeviceUnitsStayOutOfChartsAndOverview() throws Exception {
+        long t = System.currentTimeMillis() - 3*min;
+        journal.add(new Sample(t,82,0,300,4100,-450,4100,true,Sample.OFF));
+        journal.add(new Sample(t+min,81,0,300,4100,-430,4050,false,Sample.OFF));
+        read();
+        shadowOf(app.getSystemService(BatteryManager.class)).setLongProperty(BATTERY_PROPERTY_CURRENT_NOW,-430L);
+        shadowOf(app.getSystemService(BatteryManager.class)).setLongProperty(BATTERY_PROPERTY_CHARGE_COUNTER,4050L);
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        shows("电池温度"); click("电池温度");
+        shows("4050（单位待核对）"); shows("-430"); shows("单位待核对");
+        click("趋势"); shows("有效采样"); click("净功率");
+        assertEquals(0,trend().count);
+        assertTrue(trend().unknownPower);
+        assertTrue(Double.isNaN(trend().max));
+        click("日记"); shows("放电  82% → 81%"); click("放电  82% → 81%");
+        assertNotNull(find(ShadowAlertDialog.getLatestAlertDialog().getWindow().getDecorView(),"未计入峰值"));
+    }
+
+    @Test public void narrowTrendAndDiaryUseSameHistoryWithoutRewritingRawValues() throws Exception {
+        RecorderService.prefs(app).edit().putInt(RecorderService.DESIGN_KEY,5000).commit();
+        long t = System.currentTimeMillis() - 8*Analysis.HOUR;
+        for (int j=0;j<8;j++) {
+            int level = 20 + 20*(j/4) + 10*Math.min(j%4,2);
+            journal.add(new Sample(t+j*5*min,level,j%4==3?0:1,310,4000,j%4==3?-400:6000,
+                    level*50,j==0,Sample.OFF));
+        }
+        for (int j=40;j<=470;j+=10)
+            journal.add(new Sample(t+j*min,60,0,310,4000,-400,3000,false,Sample.OFF));
+        List<Sample> all = read();
+        assertEquals(1.6,all.get(all.size()-1).watts(),.00001);
+        AtomicReference<List<Sample>> shortView = new AtomicReference<>();
+        journal.load(t+2*Analysis.HOUR,5000,shortView::set);
+        await(() -> shortView.get()!=null);
+        assertEquals(1.6,shortView.get().get(0).watts(),.00001);
+        assertEquals(-400,journal.getReadableDatabase().compileStatement(
+                "SELECT ua FROM reading ORDER BY rowid DESC LIMIT 1").simpleQueryForLong());
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        shows("电池温度"); click("趋势"); shows("有效采样"); click("净功率");
+        assertEquals(24,trend().max,.00001);
+        assertTrue(trend().inferredPower);
+        click("日记"); shows("充电  40% → 60%"); click("充电  40% → 60%");
+        View details = ShadowAlertDialog.getLatestAlertDialog().getWindow().getDecorView();
+        assertNotNull(find(details,"≈24.00 W"));
+        assertNotNull(find(details,"5000 mAh"));
+    }
+
+    @Test public void singlePointPowerSwitchGroupExposesEachOriginalEvent() throws Exception {
+        long t = yesterday().from + 8*Analysis.HOUR;
+        int[] sources = {0,2,0,1,2,1};
+        int[] delays = {0,5000,5014,5943,6825,6827};
+        for (int i=0;i<6;i++) journal.add(new Sample(t+delays[i],22,sources[i],310,4000,-400,1100000,
+                i==0,Sample.OFF));
+        read();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        shows("电池温度"); click("日记"); shows("短暂电源切换");
+        View group = find(content(),"短暂电源切换");
+        assertTrue(group.performClick());
+        AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+        assertEquals(2,dialog.getListView().getCount());
+        assertTrue(dialog.getListView().getItemAtPosition(0).toString().contains("USB"));
+        assertTrue(dialog.getListView().getItemAtPosition(1).toString().contains("未接电"));
+        dialog.dismiss();
+        assertEquals(6,read().size());
     }
 }

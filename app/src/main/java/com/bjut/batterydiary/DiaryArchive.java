@@ -129,15 +129,41 @@ final class DiaryArchive {
     }
 
     private static String field(int value) { return value == Sample.NA ? "" : Integer.toString(value); }
+    private static String numeric(double value) {
+        return Double.isFinite(value) ? java.math.BigDecimal.valueOf(value).stripTrailingZeros().toPlainString() : "";
+    }
+
+    private static String unit(SensorUnits.Status status, String base) {
+        return status == SensorUnits.Status.INFERRED ? "m" + base :
+                status == SensorUnits.Status.STANDARD ? "u" + base : "";
+    }
+
     void csv(OutputStream stream) throws IOException {
+        exportCsv(stream, null);
+    }
+
+    void checkedCsv(OutputStream stream, int design) throws IOException {
+        exportCsv(stream, design);
+    }
+
+    private void exportCsv(OutputStream stream, Integer design) throws IOException {
         BufferedWriter out = new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8));
-        out.write("\ufefftime_utc,level_pct,source_code,temperature_c,voltage_mv,current_ua,charge_uah,screen,boundary\r\n");
+        out.write("\ufefftime_utc,level_pct,source_code,temperature_c,voltage_mv,");
+        out.write(design == null ? "current_ua,charge_uah,screen,boundary\r\n"
+                : "current_raw,charge_raw,screen,boundary,current_unit,charge_unit,current_unit_status,"
+                        + "charge_unit_status,current_ma,charge_mah,power_w\r\n");
         String[] screens = {"unknown", "off", "unlocked", "locked"};
-        for (Sample s : rows) {
+        for (Sample s : design == null ? rows : SensorUnits.resolve(rows, design)) {
             String temp = s.temperature == Sample.NA ? "" : Double.toString(s.celsius());
             out.write(Instant.ofEpochMilli(s.time) + "," + s.level + "," + s.source + "," + temp + ","
                     + field(s.millivolts) + "," + field(s.microamps) + "," + field(s.microampHours) + ","
-                    + screens[s.screen+1] + "," + (s.boundary ? 1 : 0) + "\r\n");
+                    + screens[s.screen+1] + "," + (s.boundary ? 1 : 0));
+            if (design != null) {
+                SensorUnits.Status current = s.units.current(s), charge = s.units.charge(s);
+                out.write("," + unit(current, "A") + "," + unit(charge, "Ah") + "," + current + "," + charge
+                        + "," + numeric(s.currentMa()) + "," + numeric(s.chargeMah()) + "," + numeric(s.watts()));
+            }
+            out.write("\r\n");
         }
         out.flush();
     }

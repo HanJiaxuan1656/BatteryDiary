@@ -89,6 +89,9 @@ final class UsageReport {
             return new Range(Math.min(end, nightStart(daysAgo)), end, this);
         }
         LocalDate day(long time) { return Instant.ofEpochMilli(time).atZone(zone).toLocalDate(); }
+        boolean containsSample(long time) {
+            return time >= from && time <= to && (time != to || time < midnight(last.plusDays(1)));
+        }
         long midnight(LocalDate date) { return date.atStartOfDay(zone).toInstant().toEpochMilli(); }
     }
 
@@ -209,7 +212,8 @@ final class UsageReport {
     // Durations, not counts: a burst of duplicate readings cannot dilute a long delay.
     long delayedTime, interruptedTime;
     // 包括与范围部分重叠的间隔。longGaps 只用于首尾都在范围内的电量变化。
-    int delays, offBatteryDelays, interruptions;
+    int delays, offBatteryDelays, interruptions, boundaryCount;
+    long boundaryTime;
     Sample longestFrom, longestTo;
 
     double coverage() {
@@ -284,7 +288,7 @@ final class UsageReport {
         this.range = range;
         for (int i = toIndex - 1; i >= fromIndex; i--) {
             long time = samples.get(i).time;
-            if (time >= range.from && time <= range.to) { lastSample = time; break; }
+            if (range.containsSample(time)) { lastSample = time; break; }
         }
         Map<String, App> byPackage = new LinkedHashMap<>();
         // Independent cursors prevent a normal span crossing a gap from hiding a recovered one.
@@ -294,12 +298,21 @@ final class UsageReport {
         long midnight = range.from, tomorrow = range.midnight(date.plusDays(1));
         for (int i = fromIndex + 1; i < toIndex; ++i) {
             Sample a = samples.get(i - 1), b = samples.get(i);
+            long start = Math.max(highWater, a.time), end = Math.min(range.to, b.time);
+            if (b.boundary) {
+                if (end > start) {
+                    boundaryCount++;
+                    boundaryTime += end - start;
+                    highWater = end;
+                }
+                session = b.time;
+                continue;
+            }
             boolean gap = Analysis.gap(a, b);
             if (!gap && (!Analysis.adjacent(a, b) || a.screen == Sample.UNKNOWN)) {
                 session = b.time;
                 continue;
             }
-            long start = Math.max(highWater, a.time), end = Math.min(range.to, b.time);
             if (end <= start) continue;
             // Count only the overlap with this day/night. Classify by the original spacing,
             // even if midnight splits a long interruption into two short pieces.

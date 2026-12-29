@@ -45,6 +45,7 @@ final class TrendChart extends View {
     private float low, high;
     double min = Double.NaN, max = Double.NaN;
     int count;
+    boolean inferredPower, unknownPower;
 
     TrendChart(Context c, List<Sample> data, Metric metric, long start, long end, boolean interactive) {
         this(c, data, metric, start, end, interactive, null);
@@ -78,6 +79,10 @@ final class TrendChart extends View {
             Sample s = data.get(i);
             if (timeline && (s.time < start || s.time > end)) continue;
             hasSamples = true;
+            if (metric == Metric.POWER) {
+                inferredPower |= s.units.current(s) == SensorUnits.Status.INFERRED;
+                unknownPower |= s.units.current(s) == SensorUnits.Status.UNKNOWN;
+            }
             double v = valueAt(i);
             if (!Double.isFinite(v)) continue;
             earliest = Math.min(earliest, s.time);
@@ -114,7 +119,7 @@ final class TrendChart extends View {
             description = metric.name + "最低 " + metric.format(min) + "，最高 " + metric.format(max);
             updateFocus(-1);
         } else {
-            description = !hasSamples ? "此时段没有记录" : metric == Metric.SPEED ? "暂无连续的充电速度样本" : "设备未提供这项数据";
+            description = !hasSamples ? "此时段没有记录" : metric == Metric.SPEED ? "暂无连续的充电速度样本" : unknownPower ? "电流单位待核对" : "设备未提供这项数据";
             setContentDescription(description);
         }
         setClickable(interactive && count > 0);

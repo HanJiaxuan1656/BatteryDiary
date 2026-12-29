@@ -15,7 +15,7 @@ import java.util.concurrent.Executors;
 
 /** Storage Access Framework: the user selects a single document, never a directory. */
 final class DiaryFiles {
-    static final int CSV = 101, BACKUP = 102, RESTORE = 103, DIAGNOSTICS = 104, BATTERY_ONLY = 105;
+    static final int CSV = 101, BACKUP = 102, RESTORE = 103, DIAGNOSTICS = 104, BATTERY_ONLY = 105, LEGACY_CSV = 106;
     private static final ExecutorService FILES = Executors.newSingleThreadExecutor();
     private final MainActivity app;
     private final Journal journal;
@@ -26,16 +26,17 @@ final class DiaryFiles {
         journal = Journal.get(app);
     }
     void menu() {
-        int[] actions = {CSV, BACKUP, BATTERY_ONLY, RESTORE, DIAGNOSTICS};
+        int[] actions = {CSV, BACKUP, BATTERY_ONLY, RESTORE, DIAGNOSTICS, LEGACY_CSV};
         dialog = new AlertDialog.Builder(app).setTitle("导出与备份")
-                .setItems(new String[]{"导出电池采样 CSV", "备份电池日记", "备份日记（不含应用记录）", "从备份恢复", "导出采样诊断 TXT"},
+                .setItems(new String[]{"导出电池采样 CSV（含单位核对）", "备份电池日记", "备份日记（不含应用记录）", "从备份恢复", "导出采样诊断 TXT", "导出旧版 CSV（原始值）"},
                         (d, index) -> explain(actions[index])).setNegativeButton("取消", null).show();
     }
     void exportDiagnostics() { explain(DIAGNOSTICS); }
     private void explain(int action) {
         boolean restore = action == RESTORE;
         if (restore && RecorderService.running()) { message("请先关闭连续记录，再恢复日记。"); return; }
-        String detail = action == CSV ? "导出近 30 天的采样和屏幕状态，不含应用包名。CSV 用于表格分析，不能用于恢复。"
+        String detail = action == CSV ? "导出近 30 天原值、单位判定和换算值。推测单位标记为 INFERRED，存疑或缺失时换算列留空。不含应用包名，不能用于恢复。"
+                : action == LEGACY_CSV ? "保留旧版九列原值，列名中的单位未经核对。仅用于兼容旧表格，不能用于恢复。"
                 : action == DIAGNOSTICS ? "导出当前采样状态、系统省电状态及近 7 天关键事件，含时间和接电状态，不含应用包名、使用内容或设备标识。请在分享前检查文件。"
                 : restore ? "选择可信的 .bdj 备份。将先校验文件并预览可恢复的数据，确认前不会覆盖日记。"
                 : action == BATTERY_ONLY ? "只备份近 30 天的电池采样和屏幕状态，不含应用包名或使用时段。文件未加密。恢复此文件会替换全部日记，包括本机的应用记录。"
@@ -48,16 +49,16 @@ final class DiaryFiles {
     private void pick(int action) {
         boolean restore = action == RESTORE;
         Intent intent = new Intent(restore ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_CREATE_DOCUMENT)
-                .addCategory(Intent.CATEGORY_OPENABLE).setType(restore ? "*/*" : action == CSV ? "text/csv"
+                .addCategory(Intent.CATEGORY_OPENABLE).setType(restore ? "*/*" : isCsv(action) ? "text/csv"
                         : action == DIAGNOSTICS ? "text/plain" : "application/octet-stream");
         if (!restore) intent.putExtra(Intent.EXTRA_TITLE, "BatteryDiary-" + Ui.date(System.currentTimeMillis(), "yyyyMMdd-HHmmss")
-                + (action == CSV ? ".csv" : action == DIAGNOSTICS ? "-diagnostics.txt"
+                + (action == LEGACY_CSV ? "-legacy.csv" : action == CSV ? ".csv" : action == DIAGNOSTICS ? "-diagnostics.txt"
                         : action == BATTERY_ONLY ? "-battery.bdj" : ".bdj"));
         try { app.startActivityForResult(intent, action); }
         catch (ActivityNotFoundException | SecurityException e) { message("系统文件选择器不可用。"); }
     }
     void result(int action, int result, Intent data) {
-        if (action < CSV || action > BATTERY_ONLY || result != Activity.RESULT_OK || app.isFinishing() || app.isDestroyed()) return;
+        if (action < CSV || action > LEGACY_CSV || result != Activity.RESULT_OK || app.isFinishing() || app.isDestroyed()) return;
         Uri uri = data == null ? null : data.getData();
         if (uri == null || !"content".equals(uri.getScheme())) { message("无法访问所选文件。"); return; }
         if (action == DIAGNOSTICS) {
@@ -78,10 +79,11 @@ final class DiaryFiles {
             AlertDialog saving = dialog = new AlertDialog.Builder(app).setMessage("正在导出日记…")
                     .setNegativeButton("隐藏", null).show();
             RecorderService.checkpoint();
+            int design = app.design();
             journal.snapshot(action == BACKUP, archive -> {
                 if (archive == null) finish(saving, "无法读取日记，或记录数超过备份上限。");
                 else if (archive.rows.isEmpty()) finish(saving, "没有可导出的采样，所选文件为空。");
-                else FILES.execute(() -> write(uri, archive, action == CSV, saving));
+                else FILES.execute(() -> write(uri, archive, action, design, saving));
             });
         }
     }
@@ -95,15 +97,19 @@ final class DiaryFiles {
         }
         app.runOnUiThread(() -> finish(saving, "已导出采样诊断。"));
     }
-    private void write(Uri uri, DiaryArchive archive, boolean csv, AlertDialog saving) {
+    private static boolean isCsv(int action) { return action == CSV || action == LEGACY_CSV; }
+
+    private void write(Uri uri, DiaryArchive archive, int action, int design, AlertDialog saving) {
         try (OutputStream out = app.getContentResolver().openOutputStream(uri, "wt")) {
             if (out == null) throw new IOException();
-            if (csv) archive.csv(out); else archive.write(out);
+            if (action == CSV) archive.checkedCsv(out, design);
+            else if (action == LEGACY_CSV) archive.csv(out);
+            else archive.write(out);
         } catch (IOException | RuntimeException e) {
             app.runOnUiThread(() -> finish(saving, "写入失败，文件可能不完整。请检查保存位置和可用空间。"));
             return;
         }
-        app.runOnUiThread(() -> finish(saving, (csv ? "已导出 " : "已备份 ") + archive.rows.size() + " 条采样。"));
+        app.runOnUiThread(() -> finish(saving, (isCsv(action) ? "已导出 " : "已备份 ") + archive.rows.size() + " 条采样。"));
     }
     private void read(Uri uri, AlertDialog check) {
         DiaryArchive archive;

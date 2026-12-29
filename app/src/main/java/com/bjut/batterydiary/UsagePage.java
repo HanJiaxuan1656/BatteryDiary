@@ -208,6 +208,10 @@ final class UsagePage {
             if (period == MONTH && Double.isFinite(t.litRate())) ui.add(body, ui.note("未接电亮屏掉电 " + rate(t.litRate())), 4);
             if (t.charging > 0) ui.add(body, ui.note("接电亮屏 " + time(t.charging) + "，只计时长。"), 4);
         }
+        if (report.boundaryCount > 0) {
+            ui.add(body, ui.note("记录段之间空白 " + report.boundaryCount + " 次，共 "
+                    + time(report.boundaryTime) + "。这部分不计入开录覆盖率。"), 4);
+        }
         if (period == DAY && report.lastSample > 0 && report.recordingTime() == 0) {
             ui.add(body, ui.note("最近采样 " + date(report.lastSample, "HH:mm:ss")), 4);
         }

@@ -354,7 +354,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (page == 0) {
-            pageRead = journal.overview(WINDOWS[0], data -> {
+            pageRead = journal.overview(WINDOWS[0], design(), data -> {
                 if (key != request) return;
                 if (!preparePage(data != null)) {
                     controls(body, 12);
@@ -368,7 +368,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (page == 2) {
-            pageRead = journal.diary(running(), data -> {
+            pageRead = journal.diary(running(), design(), data -> {
                 if (key != request || !preparePage(data != null)) return;
                 pages = new Pages(this, ui, body);
                 pages.renderDiary(data.sessions, data.cycle);
@@ -385,7 +385,7 @@ public final class MainActivity extends Activity {
             });
             return;
         }
-        pageRead = journal.load(System.currentTimeMillis() - WINDOWS[window], data -> {
+        pageRead = journal.load(System.currentTimeMillis() - WINDOWS[window], design(), data -> {
             if (key != request || !preparePage(data != null)) return;
             pages = new Pages(this, ui, body, data);
             pages.trends();
@@ -656,7 +656,7 @@ public final class MainActivity extends Activity {
             ui.divider(about);
         }
         actionRow(about, "读数说明", ui.ink, () -> new AlertDialog.Builder(this).setTitle("读数说明")
-                .setMessage("净功率\n电池端净电流绝对值与电压的乘积，不等于充电器输出。不同机型的电流方向和精度可能不同，缺少读数时显示“—”。"
+                .setMessage("净功率\n电池端净电流绝对值与电压的乘积，不等于充电器输出。不同机型的电流方向和精度可能不同。≈ 表示单位为推测。电荷用设计容量和多个电量点核对，电流另需两次充电积分支持。单位存疑时保留原值，净功率显示“—”。"
                         + "\n\n续航估算\n按当前场景估算，样本不足时参考近期混合用法。解锁亮屏和混合使用至少 10 分钟、息屏至少 1 小时，均需下降至少 2 个百分点。"
                         + "只看本段放电最近最多 3 小时，不跨停录、超过 15 分钟的中断或电量回升。点概览的“预估依据”查看详情。")
                 .setPositiveButton("关闭", null).show());

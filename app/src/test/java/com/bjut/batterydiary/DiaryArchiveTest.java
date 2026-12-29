@@ -74,4 +74,19 @@ public class DiaryArchiveTest {
         assertTrue(csv.contains("Z,87,0,31.4,3930,-123456,,unlocked,0"));
         assertFalse(csv.contains("org.example.app"));
     }
+
+    @Test public void checkedExportSeparatesUnknownMissingAndStandardWithoutChangingLegacy() throws Exception {
+        DiaryArchive archive = new DiaryArchive(NOW,Arrays.asList(row(NOW-60000),
+                new Sample(NOW,80,0,316,4200,-380,4000,true,Sample.OFF)),Collections.emptyList());
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        archive.checkedCsv(out,0);
+        String[] csv = out.toString("UTF-8").split("\r\n");
+        assertTrue(csv[0].contains("current_raw,charge_raw"));
+        assertTrue(csv[1].contains("uA,,STANDARD,MISSING,-123.456,,"));
+        assertTrue(csv[2].endsWith("-380,4000,off,1,,,UNKNOWN,UNKNOWN,,,"));
+        assertEquals(16,csv[2].split(",",-1).length);
+        out.reset();
+        archive.csv(out);
+        assertEquals(9,out.toString("UTF-8").split("\r\n")[2].split(",").length);
+    }
 }

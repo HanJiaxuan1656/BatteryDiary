@@ -47,16 +47,20 @@ final class RecordingQuality {
     final List<Span> spans = new ArrayList<>();
     final List<Span> incidents = new ArrayList<>();
     int saved, automatic, unknown, intervals;
+    long beforeFirst, afterLast;
     long intervalSum;
 
     RecordingQuality(UsageReport.Range day, List<Sample> rows, List<Trace> traces, List<UsageReport.Span> recovered) {
         report = new UsageReport(day, rows, recovered);
         long through = day.from;
-        long midnight = day.midnight(day.first.plusDays(1));
+        if (!rows.isEmpty()) {
+            beforeFirst = Math.max(0, Math.min(day.to, rows.get(0).time) - day.from);
+            afterLast = Math.max(0, day.to - Math.max(day.from, rows.get(rows.size()-1).time));
+        }
         for (int i = 0; i < rows.size(); i++) {
             Sample b = rows.get(i);
             Trace current = traces.get(i);
-            if (b.time >= day.from && b.time <= day.to && b.time < midnight) {
+            if (day.containsSample(b.time)) {
                 saved++;
                 if (current == null) unknown++;
                 else if (current.automatic) automatic++;
@@ -66,8 +70,14 @@ final class RecordingQuality {
             long start = Math.max(through, a.time), end = Math.min(day.to, b.time);
             if (start >= end) continue;
             boolean gap = gap(a, b);
-            if (!gap && (!adjacent(a, b) || a.screen == Sample.UNKNOWN)) continue;
-            blank(through, start, rows, traces, i-1);
+            if (!b.boundary && !gap && (!adjacent(a, b) || a.screen == Sample.UNKNOWN)) continue;
+            add(through, start, State.BLANK, Evidence.UNKNOWN, -1);
+            // 记录边界即使只有几毫秒或没有停录证据，也要单独显示，不计入自动采样中断。
+            if (b.boundary) {
+                add(start, end, State.BLANK, reason(traces.get(i-1), current), -1, true);
+                through = end;
+                continue;
+            }
             long ms = b.time - a.time;
             State state = gap ? State.GAP : ms >= DELAYED ? State.DELAY : State.NORMAL;
             // 平均间隔用与本日相交的完整间隔。跨午夜的长间隔不能拆成两次正常采样。
@@ -78,35 +88,12 @@ final class RecordingQuality {
             add(start, end, state, slept ? Evidence.SLEEP : Evidence.UNKNOWN, sleep);
             through = end;
         }
-        blank(through, day.to, rows, traces, rows.size());
-    }
-
-    // 停录/重开、旧版本缺状态、首尾没有配对读数的区域都留灰。检查空白内部的分段，
-    // 即使连续几次开录都只有一条读数，也不把它们之间的时间算成自动采样中断。
-    private int cursor;
-    private void blank(long from, long to, List<Sample> rows, List<Trace> traces, int limit) {
-        if (to <= from) return;
-        for (; cursor < limit; cursor++) {
-            Sample a = rows.get(cursor);
-            if (a.time >= to) break;
-            if (cursor + 1 >= rows.size()) {
-                Trace last = traces.get(cursor);
-                if (last != null && (last.marker == MANUAL || last.marker == FINISHED)) {
-                    add(from, Math.max(from, a.time), State.BLANK, Evidence.UNKNOWN, -1);
-                    add(Math.max(from, a.time), to, State.BLANK, reason(last, null), -1);
-                    return;
-                }
-                break;
-            }
-            Sample b = rows.get(cursor + 1);
-            if (b.time <= from || !b.boundary) continue;
-            long begin = Math.max(from, a.time), end = Math.min(to, b.time);
-            if (begin >= end) continue;
-            add(from, begin, State.BLANK, Evidence.UNKNOWN, -1);
-            add(begin, end, State.BLANK, reason(traces.get(cursor), traces.get(cursor+1)), -1);
-            from = end;
-        }
-        add(from, to, State.BLANK, Evidence.UNKNOWN, -1);
+        int last = rows.size()-1;
+        if (last >= 0 && rows.get(last).time < day.to) {
+            long since = Math.max(through, rows.get(last).time);
+            add(through, since, State.BLANK, Evidence.UNKNOWN, -1);
+            add(since, day.to, State.BLANK, reason(traces.get(last), null), -1);
+        } else add(through, day.to, State.BLANK, Evidence.UNKNOWN, -1);
     }
 
     private static Evidence reason(Trace left, Trace right) {
@@ -122,6 +109,10 @@ final class RecordingQuality {
     }
 
     private void add(long start, long end, State state, Evidence reason, long sleep) {
+        add(start, end, state, reason, sleep, false);
+    }
+
+    private void add(long start, long end, State state, Evidence reason, long sleep, boolean boundary) {
         if (end <= start) return;
         Span last = spans.isEmpty() ? null : spans.get(spans.size()-1);
         if (last != null && state == State.NORMAL && last.state == state && last.end == start) {
@@ -130,6 +121,6 @@ final class RecordingQuality {
         }
         Span span = new Span(start, end, state, reason, sleep);
         spans.add(span);
-        if (state == State.DELAY || state == State.GAP || reason != Evidence.UNKNOWN) incidents.add(span);
+        if (boundary || state == State.DELAY || state == State.GAP || reason != Evidence.UNKNOWN) incidents.add(span);
     }
 }

@@ -272,4 +272,12 @@ public class AnalysisTest {
         assertFalse(alert.update(point(3, 95, 0, 0), true, 85));
         assertTrue(alert.update(point(4, 100, 1, 0), true, 100));
     }
+
+    @Test public void rejectsMixedCounterScalesEvenWithPlausibleEndpointDelta() {
+        for (int[] raw : new int[][]{{1000,1500000,2000000},{1000000,1500,2000000}}) {
+            Session s = new Session(Arrays.asList(point(0,20,1,raw[0]),point(5,30,1,raw[1]),
+                    point(10,40,1,raw[2])),false);
+            assertEquals(ChargeRecord.Status.OUTLIER,new ChargeRecord(s,5000).status);
+        }
+    }
 }

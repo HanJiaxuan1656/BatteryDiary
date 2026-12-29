@@ -40,7 +40,7 @@ final class QualityPage {
         ui.add(body, dates, 0);
         LinearLayout card = ui.card(body, 12);
         String title = r.recordingTime() == 0 ? "暂无连续记录" : r.interruptions > 0 ? "存在采样中断"
-                : r.delays > 0 ? "有采样延迟" : "已记录时段内采样间隔正常";
+                : r.boundaryCount > 0 ? "记录段之间有空白" : r.delays > 0 ? "有采样延迟" : "已记录时段内采样间隔正常";
         ui.add(card, ui.text(title, 19, r.interruptions > 0 ? ui.danger : ui.ink, true), 0);
         ui.add(card, ui.note("开录覆盖率 " + recordingCoverage(r) + (ui.compact ? "\n" : "   ·   ")
                 + "时段覆盖率 " + coverage(r)), 6);
@@ -68,15 +68,18 @@ final class QualityPage {
         ui.pair(card, "最长采样间隔", r.longestFrom == null ? "—" : interval(r.longestTo.time - r.longestFrom.time));
         ui.pair(card, "采样延迟", r.delays + " 次 · " + time(r.delayedTime));
         ui.pair(card, "采样中断", r.interruptions + " 次 · " + time(r.interruptedTime));
+        ui.pair(card, "段间空白", r.boundaryCount + " 次 · " + time(r.boundaryTime));
+        if (data.beforeFirst > 0) ui.pair(card, "首条记录前", time(data.beforeFirst));
+        if (data.afterLast > 0) ui.pair(card, "末条记录后", time(data.afterLast));
         ui.pair(card, "系统补录时长", time(r.total.recovered));
         app.actionRow(card, "如何读这张图？", ui.green, () -> explain("记录质量说明",
-                "每行从左到右，四行合计一天。正常不足 3 分钟，延迟为 3–15 分钟，超过 15 分钟为中断。灰色表示没有连续记录，可能是未开录、重启、缺少屏幕状态或还在等待下一条读数。\n\n开录覆盖率不含灰色时段；时段覆盖率以当天已过去的时间为分母。只有正常和延迟计入有效时间。补录只计时长，不增加覆盖率或掉电。\n\n平均和最长间隔统计与当天相交的完整采样间隔，包含现场保存和中断，不跨记录分段。自动次数不含界面切换、开停或设置触发的读数。"));
+                "每行从左到右，四行合计一天。正常不足 3 分钟，延迟为 3–15 分钟，超过 15 分钟为中断。灰色表示没有连续记录。段间空白只计相邻记录段之间的时间，不含首条前、末条后或旧版缺少屏幕状态的时间。\n\n开录覆盖率不含灰色时段；时段覆盖率以当天已过去的时间为分母。只有正常和延迟计入有效时间。补录只计时长，不增加覆盖率或掉电。\n\n平均和最长间隔统计与当天相交的完整采样间隔，包含现场保存和中断，不跨记录分段。自动次数不含界面切换、开停或设置触发的读数。"));
         if (r.recordingTime() == 0) {
             ui.empty(ui.card(body, 12), "还没有可分析的间隔", "需要同一次记录中的两条有效读数，可切换日期查看。");
         }
         if (!data.incidents.isEmpty()) {
             LinearLayout list = ui.card(body, 12);
-            ui.add(list, ui.text("延迟、中断与停录", 17, ui.ink, true), 0);
+            ui.add(list, ui.text("延迟、中断与记录空白", 17, ui.ink, true), 0);
             incidents(list, data, data.incidents.size());
         }
         LinearLayout system = ui.card(body, 12);
@@ -122,7 +125,7 @@ final class QualityPage {
             case WRITE_FAILED: return times + "\n读数写入失败，恢复后已另起一段";
             case SLEEP: return times + "\n完整间隔内深度休眠约 " + interval(s.asleep);
             default: return times + (s.state == State.NORMAL ? "" : s.state == State.BLANK
-                    ? "\n没有连续记录" : "\n原因未知");
+                    ? "\n没有连续记录，原因未知" : "\n原因未知");
         }
     }
     private void explain(String title, String message) {

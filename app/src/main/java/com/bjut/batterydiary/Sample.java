@@ -1,6 +1,6 @@
 package com.bjut.batterydiary;
 
-/** One device reading. Units follow Android: tenths of °C, mV, µA and µAh. */
+/** Raw framework integers. Current and charge units are checked separately at read time. */
 final class Sample {
     static final int NA = Integer.MIN_VALUE;
     static final int UNKNOWN = -1, OFF = 0, UNLOCKED = 1, LOCKED = 2;
@@ -8,6 +8,7 @@ final class Sample {
     final long time;
     final int level, source, temperature, millivolts, microamps, microampHours;
     final boolean boundary;
+    final SensorUnits units;
 
     Sample(long time, int level, int source, int temperature, int millivolts,
            int microamps, int microampHours, boolean boundary) {
@@ -16,6 +17,12 @@ final class Sample {
 
     Sample(long time, int level, int source, int temperature, int millivolts,
            int microamps, int microampHours, boolean boundary, int screen) {
+        this(time, level, source, temperature, millivolts, microamps, microampHours, boundary, screen, SensorUnits.NONE);
+    }
+
+    private Sample(long time, int level, int source, int temperature, int millivolts,
+                   int microamps, int microampHours, boolean boundary, int screen, SensorUnits units) {
+        this.units = units;
         this.screen = screen;
         this.time = time;
         this.level = level;
@@ -29,9 +36,15 @@ final class Sample {
 
     boolean plugged() { return source > 0; }
 
+    Sample withUnits(SensorUnits evidence) {
+        return units == evidence ? this : new Sample(time, level, source, temperature, millivolts,
+                microamps, microampHours, boundary, screen, evidence);
+    }
+
+    double currentMa() { return units.current(this).convert(microamps); }
+    double chargeMah() { return units.charge(this).convert(microampHours); }
     double watts() {
-        if (millivolts <= 0 || microamps == NA) return Double.NaN;
-        return Math.abs((double) microamps) * millivolts / 1_000_000_000d;
+        return millivolts > 0 ? Math.abs(currentMa()) * millivolts / 1_000_000d : Double.NaN;
     }
 
     double celsius() { return temperature == NA ? Double.NaN : temperature / 10.0; }

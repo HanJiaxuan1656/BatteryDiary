@@ -79,7 +79,7 @@ final class Analysis {
             else {
                 // CHARGE_COUNTER 是剩余电荷。按百分比增量外推满充电荷，标准 µAh 要除以 1000。
                 double raw = (end - start) * 100d / s.change();
-                if (inRange(raw / 1000)) {
+                if (inRange(raw / 1000) && !SensorUnits.mixedCounters(s)) {
                     value = raw / 1000;
                     status = Status.STANDARD;
                 } else if (!inRange(raw) || !tracksLevel(s, raw)) status = Status.OUTLIER;
@@ -121,6 +121,24 @@ final class Analysis {
             end = i;
         }
         return result;
+    }
+
+    // 日记按新到旧排列。只归组被前后采样夹住的单点，保留真实插拔和原始分段。
+    static int briefSwitches(List<Session> history, int index) {
+        if (index == 0 || index + 1 >= history.size()) return 0;
+        Sample next = history.get(index-1).first;
+        Sample newest = next;
+        int i = index;
+        while (i + 1 < history.size()) {
+            Session item = history.get(i);
+            Sample point = item.first;
+            if (item.samples.size() != 1 || item.running || newest.time - point.time > 2_000
+                    || !adjacent(point, next) || point.level != next.level || point.plugged() == next.plugged()) break;
+            next = point;
+            i++;
+        }
+        Sample before = history.get(i).last;
+        return adjacent(before, next) && before.level == next.level && before.plugged() != next.plugged() ? i - index : 0;
     }
 
     static final class Estimate {

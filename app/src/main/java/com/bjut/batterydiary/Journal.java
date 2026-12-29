@@ -148,7 +148,7 @@ final class Journal extends SQLiteOpenHelper {
                     trace == null || trace.asleep < 0 ? null : trace.asleep});
             if (stats != null) {
                 String event = stats.saved(stamp, s.plugged(), System.currentTimeMillis());
-                if (event != null) appendEvent(s.time, event);
+                if (event != null) appendEvent(s.time, s.boundary ? event + " · v" + BuildConfig.VERSION_NAME : event);
             }
             capture.record(db, s, stats != null && stats.permissionWatched);
         });
@@ -354,9 +354,16 @@ final class Journal extends SQLiteOpenHelper {
         io.execute(read);
         return read;
     }
-    PageRead load(long since, Consumer<List<Sample>> callback) {
+    // 容量和日期范围来自同一次界面请求。后台执行时不再读取可变设置。
+    PageRead load(long since, int design, Consumer<List<Sample>> callback) {
         long now = System.currentTimeMillis();
-        return query(db -> readings(db, since, now, Integer.MAX_VALUE), callback);
+        return query(db -> {
+            List<Sample> rows = readings(db, Math.max(now - 30 * Analysis.DAY, since - Analysis.DAY - Analysis.MAX_GAP),
+                    now, Integer.MAX_VALUE);
+            List<Sample> checked = SensorUnits.resolve(rows, design);
+            checked.removeIf(s -> s.time < since);
+            return checked;
+        }, callback);
     }
     // 日记与健康页都要遍历近一个月的数据。与数据库读取使用同一份时间和开录快照，
     // 在工作线程完成分段和计算；不把整月的曲线复制一份，也不为日记计算容量趋势。
@@ -368,16 +375,16 @@ final class Journal extends SQLiteOpenHelper {
             cycle = ChargeAnalysis.latestCycle(rows);
         }
     }
-    PageRead diary(boolean running, Consumer<Diary> callback) {
+    PageRead diary(boolean running, int design, Consumer<Diary> callback) {
         long now = System.currentTimeMillis();
-        return query(db -> new Diary(month(db, now), running, now), callback);
+        return query(db -> new Diary(month(db, now, design), running, now), callback);
     }
     PageRead health(boolean running, int design, Consumer<Analysis.Capacity> callback) {
         long now = System.currentTimeMillis();
-        return query(db -> new Analysis.Capacity(Analysis.sessions(month(db, now), running, now), design), callback);
+        return query(db -> new Analysis.Capacity(Analysis.sessions(month(db, now, design), running, now), design), callback);
     }
-    private List<Sample> month(SQLiteDatabase db, long now) {
-        return readings(db, now - 30 * Analysis.DAY, now, Integer.MAX_VALUE);
+    private List<Sample> month(SQLiteDatabase db, long now, int design) {
+        return SensorUnits.resolve(readings(db, now - 30 * Analysis.DAY, now, Integer.MAX_VALUE), design);
     }
     private <T> PageRead query(Function<SQLiteDatabase, T> analyze, Consumer<T> callback) {
         return enqueueRead(() -> {
@@ -423,14 +430,16 @@ final class Journal extends SQLiteOpenHelper {
         }
     }
     // Home only needs stored recovery times, never app names or a new system query.
-    PageRead overview(long window, Consumer<Overview> callback) {
+    PageRead overview(long window, int design, Consumer<Overview> callback) {
         UsageReport.Range day = new UsageReport.Range(null, UsageReport.DAY, System.currentTimeMillis(),
                 ZoneId.systemDefault(), NightSettings.read(applicationContext));
         boolean recording = RecorderService.running();
         // 自定义时段可能从凌晨或白天开始，不能因此少取今天零点后的读数。
         long from = Math.min(day.to - window, Math.min(day.from, day.lastNight().from));
         return query(db -> {
-            List<Sample> rows = reportReadings(db, from, day.to);
+            // 使用与趋势和导出相同的单位证据，不受近 6 小时显示窗口截断。
+            List<Sample> rows = reportReadings(db, Math.min(from, day.to - Analysis.DAY), day.to);
+            rows = SensorUnits.resolve(rows, design);
             // 补录只会落在采样缺口内。正常连续记录时不必每次刷新都去读前台应用表。
             // 对相交而非完整落入当天的缺口也要查，避免跨午夜时丢掉当天的补录时长。
             List<UsageReport.Span> recovered = Collections.emptyList();

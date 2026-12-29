@@ -60,7 +60,7 @@ final class Pages {
         first.addView(dial, dialSize, dialSize);
         ui.add(hero, first, 0);
         ForecastView forecast = new ForecastView(ui, hero, lead, status, latest, running, factor, app::forecastReview);
-        boolean hasSummary = today.total.hasData() || today.interruptedTime > 0
+        boolean hasSummary = today.boundaryCount > 0 || today.total.hasData() || today.interruptedTime > 0
                 || night.total.offBattery > 0 || night.interruptedTime > 0;
         View divider = new View(app);
         divider.setBackgroundColor(0x32ffffff);
@@ -123,24 +123,47 @@ final class Pages {
             dial.setLevel(s.level, s.plugged() && battery.status == android.os.BatteryManager.BATTERY_STATUS_CHARGING);
             update(temp, decimal(s.celsius(), 1, "°C"));
             update(volts, s.millivolts == Sample.NA ? "—" : decimal(s.millivolts/1000d, 2, " V"));
-            update(watts, decimal(s.watts(), 2, " W"));
+            Sample checked = liveSample(s);
+            update(watts, power(checked.watts(), checked.units.current(checked) == SensorUnits.Status.INFERRED));
         };
     }
 
+    private Sample liveSample(Sample s) {
+        if (rows.isEmpty() || !running || Journal.get(app).error) return s;
+        Sample last = rows.get(rows.size() - 1);
+        return (last.time == s.time || adjacent(last, s)) ? s.withUnits(last.units) : s;
+    }
+
+    private static String power(double watts, boolean inferred) {
+        return (inferred && Double.isFinite(watts) ? "≈" : "") + decimal(watts, 2, " W");
+    }
+
+    private static String reading(int raw, SensorUnits.Status status, String unit) {
+        if (status == SensorUnits.Status.MISSING) return "—";
+        if (status == SensorUnits.Status.UNKNOWN) return raw + "（单位待核对）";
+        double value = status.convert(raw);
+        return (status == SensorUnits.Status.INFERRED ? "≈" : "")
+                + decimal(value, value != 0 && Math.abs(value) < 1 ? 3 : 0, unit);
+    }
+
     // 首次展开时才创建明细，直接使用同一次实时读数，避免点击时再向系统采样。
-    private TextView current, charge, source;
+    private TextView current, rawCurrent, charge, source;
     private void showReadings(LinearLayout extra, Battery battery) {
         if (current == null) {
-            current = ui.pair(extra, "电流（系统原值）", "");
+            current = ui.pair(extra, "电池电流", "");
+            ui.divider(extra);
+            rawCurrent = ui.pair(extra, "电流（系统原值）", "");
             ui.divider(extra);
             charge = ui.pair(extra, "剩余电荷", "");
             ui.divider(extra);
             source = ui.pair(extra, "电源类型", "");
-            ui.add(extra, ui.note("净功率由电池电压与电流估算，不代表充电器输出功率。"), 6);
+            ui.add(extra, ui.note("净功率为电池端估算值。≈ 表示单位经历史记录推测。单位待核对时仅显示原值，可在健康页填写设计容量。"), 6);
         }
-        Sample s = battery == null ? null : battery.value;
-        update(current, s == null || s.microamps == Sample.NA ? "—" : decimal(s.microamps/1000d, 0, " mA"));
-        update(charge, s == null || s.microampHours == Sample.NA ? "—" : decimal(s.microampHours/1000d, 0, " mAh"));
+        Sample s = battery == null ? null : liveSample(battery.value);
+        update(current, s == null ? "—" : s.units.current(s) == SensorUnits.Status.UNKNOWN
+                ? "单位待核对" : reading(s.microamps, s.units.current(s), " mA"));
+        update(rawCurrent, s == null || s.microamps == Sample.NA ? "—" : Integer.toString(s.microamps));
+        update(charge, s == null ? "—" : reading(s.microampHours, s.units.charge(s), " mAh"));
         update(source, s == null ? "—" : Battery.sourceName(s.source));
     }
 
@@ -160,12 +183,18 @@ final class Pages {
             ui.add(card, stats, 12);
             if (t.recovered > 0) ui.add(card, ui.note(recoveryNote(t)), 4);
         } else if (today.recordingTime() == 0) ui.add(card, ui.note("今天还没有连续采样。"), 8);
-        if (today.recordingTime() > 0) {
-            TextView quality = ui.text("记录质量  ·  开录覆盖率 " + recordingCoverage(today) + "  ›", 13, ui.green, true);
+        if (today.recordingTime() > 0 || today.boundaryCount > 0) {
+            TextView quality = ui.text("已记录 " + time(t.covered) + "  ·  今日覆盖 " + coverage(today) + "  ›", 13, ui.green, true);
             quality.setMinimumHeight(ui.dp(44));
             quality.setGravity(Gravity.CENTER_VERTICAL);
             ui.action(quality, 0, 12, () -> app.quality(null));
             ui.add(card, quality, 2);
+            if (today.boundaryCount > 0) {
+                TextView blank = ui.note("记录段之间空白 " + today.boundaryCount
+                        + " 次，共 " + time(today.boundaryTime) + "，点此查看详情。");
+                ui.action(blank, 0, 10, () -> app.quality(null));
+                ui.add(card, blank, 6);
+            }
             if (today.interruptedTime > 0) ui.add(card, ui.note("今日采样中断 " + time(today.interruptedTime)
                     + "，点此查看详情。"), 6);
         }
@@ -242,6 +271,8 @@ final class Pages {
         ui.metric(metrics, "最高" + metric.name).setText(metric.format(plot.max));
         ui.metric(metrics, "有效采样").setText(String.valueOf(plot.count));
         ui.add(stats, metrics, 0);
+        if (plot.inferredPower) ui.add(stats, ui.note("部分电流单位由充电记录推测，功率仅供参考。"), 6);
+        if (plot.unknownPower) ui.add(stats, ui.note("电流单位待核对的采样已留空，可在健康页填写设计容量。"), 6);
         ui.explanation(section, "如何看趋势图？", "横滑选点后可围绕该点放大，左右箭头移动半屏。色条按是否连接电源区分，充电含暂停和已充满。断线处缺少连续读数。净功率显示绝对值。");
     }
 
@@ -289,7 +320,7 @@ final class Pages {
         LinearLayout list = ui.column();
         ui.add(body, list, 0);
         appendSessions(list, history, 0, app.limit, "", null);
-        ui.explanation(body, "日记如何分段？", "近 30 天的记录按插拔电源分段。充电时长包含暂停和充满后未拔线的时间。采样中断时另起一段。时间线只连接同一天连续的相邻片段。");
+        ui.explanation(body, "日记如何分段？", "近 30 天的记录按插拔电源分段。充电时长包含暂停和充满后未拔线的时间。采样中断时另起一段。全部列表中，两秒内电量不变的短暂切换可点开查看原始记录。时间线只连接同一天连续的相邻片段。");
     }
     private void appendSessions(LinearLayout list, List<Session> history, int start, int size, String previous, Sample newer) {
         int count = 0;
@@ -326,6 +357,19 @@ final class Pages {
             newer = s.first;
             if (!day.equals(previous)) ui.add(list, ui.text(day, 14, ui.muted, true), 20);
             previous = day;
+            int brief = app.filter == 0 ? briefSwitches(history, index) : 0;
+            if (brief > 0 && date(history.get(index - 1).first.time, "yyyyMMdd")
+                    .equals(date(history.get(index + brief - 1).first.time, "yyyyMMdd"))) {
+                List<Session> events = history.subList(index, index + brief);
+                TextView group = ui.text("短暂电源切换  ·  " + date(s.first.time, "HH:mm:ss")
+                        + "  ·  " + brief + " 条  ›", 14, ui.green, true);
+                ui.pad(group, 16, 15);
+                ui.action(group, ui.surface, 16, () -> showSwitches(events));
+                ui.add(list, group, 8);
+                newer = null;
+                index += brief - 1;
+                continue;
+            }
             LinearLayout tile = ui.row();
             ui.pad(tile, ui.compact ? 10 : 14, 14);
             ImageView icon = ui.icon(plugged ? R.drawable.ic_charge : R.drawable.ic_discharge,
@@ -350,6 +394,17 @@ final class Pages {
         }
         if (count == 0) ui.empty(ui.card(list, 14), "暂无符合条件的日记",
                 running ? "充电和放电会分别记录。" : "开启连续记录后，电源状态变化会自动分段。");
+    }
+
+    private void showSwitches(List<Session> events) {
+        String[] items = new String[events.size()];
+        for (int i = 0; i < items.length; i++) {
+            Sample s = events.get(items.length-1-i).first;
+            items[i] = date(s.time, "HH:mm:ss.SSS") + "  " + Battery.sourceName(s.source) + "  " + s.level + "%";
+        }
+        new AlertDialog.Builder(app).setTitle("短暂电源切换")
+                .setItems(items, (dialog, i) -> details(events.get(items.length-1-i)))
+                .setPositiveButton("关闭", null).show();
     }
 
     private void details(Session s) {
@@ -387,12 +442,19 @@ final class Pages {
             }
         } else ui.add(box, ui.note("本段只有一次采样，暂时无法绘制曲线。"), 8);
         double peakTemp = Double.NEGATIVE_INFINITY, peakPower = Double.NEGATIVE_INFINITY;
+        boolean inferred = false, unknown = false;
         for (Sample p : s.samples) {
             if (Double.isFinite(p.celsius())) peakTemp = Math.max(peakTemp, p.celsius());
-            if (Double.isFinite(p.watts())) peakPower = Math.max(peakPower, p.watts());
+            if (Double.isFinite(p.watts()) && p.watts() > peakPower) {
+                peakPower = p.watts();
+                inferred = p.units.current(p) == SensorUnits.Status.INFERRED;
+            }
+            unknown |= p.units.current(p) == SensorUnits.Status.UNKNOWN;
         }
         ui.pair(box, "最高温度", decimal(peakTemp, 1, "°C"));
-        ui.pair(box, "峰值净功率", decimal(peakPower, 2, " W"));
+        ui.pair(box, "峰值净功率", power(peakPower, inferred));
+        if (inferred) ui.add(box, ui.note("峰值使用推测的电流单位。"), 4);
+        if (unknown) ui.add(box, ui.note("电流单位待核对的读数未计入峰值。"), 4);
         new AlertDialog.Builder(app).setTitle(s.first.plugged() ? "充电详情" : "放电详情")
                 .setView(scroll).setPositiveButton("关闭", null).show();
     }
