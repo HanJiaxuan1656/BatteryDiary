@@ -20,5 +20,7 @@ jobs:
           java-version: '17'
       - name: Install Android SDK components
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"'
+      - name: Prepare verified Robolectric SDKs
+        run: bash scripts/robolectric_sdks.sh
       - name: Test, lint and build both variants
         run: ./gradlew --no-daemon testDebugUnitTest testReleaseUnitTest lintDebug lintRelease assembleDebug assembleRelease

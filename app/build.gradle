@@ -20,7 +20,13 @@ android {
         }
     }
     buildFeatures { buildConfig = true }
-    testOptions { unitTests.includeAndroidResources = true }
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            def sdkDir = System.getenv('ROBOLECTRIC_SDK_DIR')
+            if (sdkDir) systemProperty 'robolectric.dependency.dir', sdkDir
+        }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8

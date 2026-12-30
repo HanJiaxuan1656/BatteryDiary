@@ -30,6 +30,8 @@ jobs:
           if [[ -n "$previous" ]]; then
             gh release download "$previous" --pattern update.json --output "$RUNNER_TEMP/previous.json"
           fi
+      - name: Prepare verified Robolectric SDKs
+        run: bash scripts/robolectric_sdks.sh
       - name: Test and build
         run: ./gradlew --no-daemon testDebugUnitTest testReleaseUnitTest lintDebug lintRelease assembleRelease
       - name: Sign the APK with the persistent release key
