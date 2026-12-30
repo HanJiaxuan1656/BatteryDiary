@@ -36,6 +36,11 @@ final class Sample {
 
     boolean plugged() { return source > 0; }
 
+    Sample asBoundary() {
+        return boundary ? this : new Sample(time, level, source, temperature, millivolts,
+                microamps, microampHours, true, screen, units);
+    }
+
     Sample withUnits(SensorUnits evidence) {
         return units == evidence ? this : new Sample(time, level, source, temperature, millivolts,
                 microamps, microampHours, boundary, screen, evidence);

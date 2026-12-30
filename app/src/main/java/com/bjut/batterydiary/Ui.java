@@ -3,6 +3,7 @@ package com.bjut.batterydiary;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.util.TypedValue;
@@ -10,6 +11,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.Switch;
 import android.widget.TextView;
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -21,8 +23,8 @@ import static android.view.ViewGroup.LayoutParams.*;
 /** Shared spacing, typography, and native controls. All layout sizes here are in dp. */
 final class Ui {
     // The hero stays dark in either theme; other colors follow this Activity's resources.
-    static final int PINE = 0xff103e37, LIME = 0xffc6f685, WHITE = 0xffffffff;
-    final int ink, green, muted, mint, paper, surface, line, danger, heat;
+    static final int PINE = 0xff102c42, LIME = 0xff9af5d4, WHITE = 0xffffffff;
+    final int ink, green, muted, mint, paper, surface, line, danger, heat, blue, blueTint, onGreen;
     final Context context;
     final boolean compact;
     Ui(Context context) {
@@ -40,6 +42,9 @@ final class Ui {
         line = context.getColor(R.color.line);
         danger = context.getColor(R.color.danger);
         heat = context.getColor(R.color.heat);
+        blue = context.getColor(R.color.blue);
+        blueTint = context.getColor(R.color.blue_tint);
+        onGreen = context.getColor(R.color.on_green);
     }
     int dp(float value) { return Math.round(value * context.getResources().getDisplayMetrics().density); }
     void pad(View v, int h, int vertical) { v.setPadding(dp(h), dp(vertical), dp(h), dp(vertical)); }
@@ -57,16 +62,20 @@ final class Ui {
         GradientDrawable d = new GradientDrawable();
         d.setColor(color);
         d.setCornerRadius(dp(radius));
+        if (color == surface) d.setStroke(Math.max(1, dp(.65f)), line);
         return d;
     }
     void empty(LinearLayout box, String title, String hint) {
+        empty(box, R.drawable.ic_chart, title, hint);
+    }
+    void empty(LinearLayout box, int symbol, String title, String hint) {
         LinearLayout message = column();
         message.setGravity(Gravity.CENTER);
-        pad(message, 4, 15);
-        ImageView icon = icon(R.drawable.ic_chart, green, 10);
-        icon.setBackground(shape(mint, 21));
-        message.addView(icon, dp(42), dp(42));
-        TextView t = text(title, 15, ink, true);
+        pad(message, 4, 18);
+        ImageView icon = icon(symbol, green, 13);
+        icon.setBackground(shape(mint, 19));
+        message.addView(icon, dp(54), dp(54));
+        TextView t = text(title, 16, ink, true);
         t.setGravity(Gravity.CENTER);
         add(message, t, 10);
         TextView desc = note(hint);
@@ -76,13 +85,10 @@ final class Ui {
     }
 
     GradientDrawable hero() {
-        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0xff0d493e, 0xff0c342f});
-        d.setCornerRadius(dp(24));
-        return d;
+        return new HeroBackground(this);
     }
     void heroAction(View v, Runnable click) {
-        v.setBackground(new RippleDrawable(ColorStateList.valueOf(0x22ffffff), hero(), shape(WHITE, 24)));
+        v.setBackground(new RippleDrawable(ColorStateList.valueOf(0x22ffffff), hero(), shape(WHITE, 26)));
         v.setFocusable(true);
         v.setOnClickListener(ignored -> click.run());
     }
@@ -114,9 +120,39 @@ final class Ui {
         t.setLineSpacing(dp(3), 1);
         return t;
     }
+    TextView heading(String label, int symbol) {
+        TextView heading = text(label, 17, ink, true);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        Drawable glyph = context.getDrawable(symbol).mutate();
+        glyph.setTint(green);
+        glyph.setBounds(0, 0, dp(21), dp(21));
+        heading.setCompoundDrawablesRelative(glyph, null, null, null);
+        heading.setCompoundDrawablePadding(dp(7));
+        if (android.os.Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+        return heading;
+    }
+
+    Switch switchControl(boolean checked) {
+        Switch control = new Switch(context);
+        control.setShowText(false);
+        control.setSwitchMinWidth(dp(48));
+        ColorStateList colors = new ColorStateList(new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{green, context.getColor(R.color.unmeasured)});
+        GradientDrawable track = shape(0, 16);
+        track.setSize(dp(48), dp(24));
+        track.setColor(colors);
+        GradientDrawable thumb = shape(WHITE, 12);
+        thumb.setSize(dp(24), dp(24));
+        thumb.setStroke(dp(3), colors);
+        control.setTrackDrawable(track);
+        control.setThumbDrawable(thumb);
+        control.setSplitTrack(false);
+        control.setChecked(checked);
+        return control;
+    }
     // 电压、温度与系统状态常连续多次相同。相等时不触发 TextView 重新排版。
-    static void update(TextView view, String value) {
-        if (value.contentEquals(view.getText())) return;
+    static void update(TextView view, CharSequence value) {
+        if (android.text.TextUtils.equals(value, view.getText())) return;
         // 只在可见数值确实改变时轻淡入；不滚动伪造中间电量，不给后台添加循环动画。
         if (view.isShown() && view.getWidth() > 0 && view.length() > 0
                 && android.animation.ValueAnimator.areAnimatorsEnabled()) {
@@ -187,8 +223,13 @@ final class Ui {
     }
     TextView metric(LinearLayout row, String caption) { return metric(row, caption, false); }
     TextView metric(LinearLayout row, String caption, boolean dark) {
-        int labelColor = dark ? 0xffc7e1d8 : muted, valueColor = dark ? WHITE : ink;
+        int labelColor = dark ? 0xffc4dce6 : muted, valueColor = dark ? WHITE : ink;
         if (compact) return metricLine(row, caption, labelColor, valueColor);
+        if (row.getChildCount() != 0) {
+            View separator = new View(context);
+            separator.setBackgroundColor(dark ? 0x30ffffff : line);
+            row.addView(separator, Math.max(1, dp(.7f)), dp(28));
+        }
         LinearLayout box = column();
         box.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView value = number(dark ? 19 : 21, valueColor);
@@ -211,18 +252,28 @@ final class Ui {
         add(group, line, 0);
         return value;
     }
+    LinearLayout metricSelector(String[] names, int selection, IntConsumer onSelect) {
+        return segment(names, selection, onSelect, true);
+    }
     LinearLayout segment(String[] names, int selection, IntConsumer onSelect) {
+        return segment(names, selection, onSelect, false);
+    }
+    private LinearLayout segment(String[] names, int selection, IntConsumer onSelect, boolean secondary) {
         LinearLayout group = row();
-        group.setBackground(shape(context.getColor(R.color.segment), 15));
-        pad(group, 4, 4);
+        if (!secondary) {
+            group.setBackground(shape(context.getColor(R.color.segment), 15));
+            pad(group, 4, 4);
+        }
         for (int i = 0; i < names.length; ++i) {
             final int index = i;
             boolean selected = selection == i;
-            TextView item = text(names[i], 14, selected ? green : muted, selected);
+            int foreground = secondary ? green : onGreen;
+            int background = secondary ? mint : green;
+            TextView item = text(names[i], 14, selected ? foreground : muted, selected);
             item.setGravity(Gravity.CENTER);
-            item.setMinHeight(dp(38));
+            item.setMinHeight(dp(40));
             item.setSelected(selected);
-            action(item, selected ? surface : 0, 12, () -> { if (!selected) onSelect.accept(index); });
+            action(item, selected ? background : 0, 12, () -> { if (!selected) onSelect.accept(index); });
             weight(group, item);
         }
         return group;

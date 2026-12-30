@@ -12,9 +12,10 @@ import android.view.View;
 /** 电量文字由旁边的 TextView 朗读。仅充电时用闪电，避免用户误认放电时也在充电。 */
 final class ChargeDial extends View {
     private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final RectF circle = new RectF(11, 11, 125, 125);
+    private final RectF circle = new RectF(12, 12, 124, 124);
     private final Path bolt = new Path();
-    private final Shader glow = new LinearGradient(24, 119, 110, 16, 0xff48cfaa, Ui.LIME, Shader.TileMode.CLAMP);
+    private final Shader glow = new LinearGradient(12, 104, 119, 39,
+            new int[]{0xff35bed7, 0xff4fe9c3, 0xffc7fa9a}, null, Shader.TileMode.CLAMP);
     private int level = -1;
     private boolean charging;
 
@@ -35,30 +36,35 @@ final class ChargeDial extends View {
         c.scale(size/136f, size/136f);
         boolean low = level >= 0 && level <= 20;
         int bright = low ? 0xffffca82 : Ui.LIME;
+        ink.setStyle(Paint.Style.FILL);
+        ink.setColor(0x4411253b);
+        c.drawCircle(68, 68, 65, ink);
         ink.setStrokeCap(Paint.Cap.ROUND);
         ink.setStyle(Paint.Style.STROKE);
-        ink.setStrokeWidth(10);
-        ink.setColor(0x2cffffff);
-        c.drawArc(circle, 135, 270, false, ink);
+        ink.setStrokeWidth(9);
+        ink.setColor(0x30dff5ff);
+        c.drawArc(circle, 125, 290, false, ink);
         if (level > 0) {
             ink.setColor(bright);
             if (!low) ink.setShader(glow);
-            c.drawArc(circle, 135, 2.7f * level, false, ink);
+            c.drawArc(circle, 125, 2.9f * level, false, ink);
             ink.setShader(null);
             c.save();
-            c.rotate(135 + level*2.7f, 68, 68);
+            c.rotate(125 + level*2.9f, 68, 68);
             ink.setStyle(Paint.Style.FILL);
-            ink.setColor(Ui.WHITE); c.drawCircle(125, 68, 5.4f, ink);
-            ink.setColor(Ui.PINE); c.drawCircle(125, 68, 2.6f, ink);
+            ink.setColor(0x38ffffff); c.drawCircle(124, 68, 9.5f, ink);
+            ink.setColor(Ui.WHITE); c.drawCircle(124, 68, 5.5f, ink);
+            ink.setColor(Ui.PINE); c.drawCircle(124, 68, 2.4f, ink);
             c.restore();
         }
+        ink.setStyle(Paint.Style.STROKE);
         ink.setStrokeWidth(1.5f);
         c.save();
-        c.rotate(-135, 68, 68);
-        for (int i=0; i<=40; i++) {
-            ink.setColor(i*100 <= level*40 ? bright : 0x44ffffff);
-            c.drawLine(68, 21, 68, i%5 == 0 ? 27 : 24, ink);
-            c.rotate(6.75f, 68, 68);
+        c.rotate(-145, 68, 68);
+        for (int i=0; i<=50; i++) {
+            ink.setColor(level > 0 && i*2 <= level ? bright : 0x55ffffff);
+            c.drawLine(68, 22, 68, i%5 == 0 ? 28 : 24, ink);
+            c.rotate(5.8f, 68, 68);
         }
         c.restore();
         if (level < 0) return;
@@ -74,9 +80,9 @@ final class ChargeDial extends View {
             if (level > 0) c.drawRoundRect(51, 60, 51+31*level/100f, 76, 3, 3, ink);
         }
         ink.setTextAlign(Paint.Align.CENTER);
-        ink.setTextSize(11);
-        ink.setColor(0xccffffff);
-        c.drawText("0", 39, 118, ink);
-        c.drawText("100", 97, 118, ink);
+        ink.setTextSize(10);
+        ink.setColor(0xd0ffffff);
+        c.drawText("0", 47, 119, ink);
+        c.drawText("100", 82, 119, ink);
     }
 }

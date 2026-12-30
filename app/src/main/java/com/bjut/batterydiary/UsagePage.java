@@ -192,40 +192,46 @@ final class UsagePage {
         metric(row, "亮屏掉电", t.covered == 0 ? "—" : pct(t.litDrop));
         metric(row, "锁屏及息屏", t.covered == 0 ? "—" : pct(t.offDrop + t.lockedDrop));
         ui.add(card, row, 10);
+        LinearLayout summary = ui.card(body, 12);
+        ui.pad(summary, 16, 8);
         if (report.recordingTime() > 0) {
             String separator = ui.compact ? "\n" : "  ·  ";
-            ui.add(body, ui.text("开录覆盖率 " + recordingCoverage(report) + separator + "有效记录 " + time(t.covered), 14, ui.ink, true), 10);
+            ui.add(summary, ui.text("开录覆盖率 " + recordingCoverage(report) + separator + "有效记录 " + time(t.covered), 14, ui.ink, true), 6);
             String periodCoverage = report.range.weekly ? coverage(report, WeeklyReport.MIN_COVERAGE) : coverage(report);
             String recent = period == DAY && report.lastSample > 0 ? "最近采样 " + date(report.lastSample, "HH:mm:ss")
                     : "开录时长 " + time(report.recordingTime());
-            ui.add(body, ui.note("时段记录覆盖率 " + periodCoverage + separator + recent), 4);
+            ui.add(summary, ui.note("时段记录覆盖率 " + periodCoverage + separator + recent), 4);
             String cadence = report.delays == 0 && report.interruptions == 0 ? "间隔均小于 3 分钟"
                     : "延迟 " + report.delays + " 次  ·  中断 " + report.interruptions + " 次";
             TextView details = button("采样详情  ·  " + cadence + "  ›", 14, () -> samplingDetails(report));
             details.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            ui.add(body, details, 0);
-            if (t.recovered > 0) ui.add(body, ui.note(recoveryNote(t)), 4);
-            if (period == MONTH && Double.isFinite(t.litRate())) ui.add(body, ui.note("未接电亮屏掉电 " + rate(t.litRate())), 4);
-            if (t.charging > 0) ui.add(body, ui.note("接电亮屏 " + time(t.charging) + "，只计时长。"), 4);
+            ui.add(summary, details, 0);
+            if (t.recovered > 0) ui.add(summary, ui.note(recoveryNote(t)), 4);
+            if (period == MONTH && Double.isFinite(t.litRate())) ui.add(summary, ui.note("未接电亮屏掉电 " + rate(t.litRate())), 4);
+            if (t.charging > 0) ui.add(summary, ui.note("接电亮屏 " + time(t.charging) + "，只计时长。"), 4);
         }
         if (report.boundaryCount > 0) {
-            ui.add(body, ui.note("记录段之间空白 " + report.boundaryCount + " 次，共 "
+            ui.add(summary, ui.note("记录段之间空白 " + report.boundaryCount + " 次，共 "
                     + time(report.boundaryTime) + "。这部分不计入开录覆盖率。"), 4);
         }
         if (period == DAY && report.lastSample > 0 && report.recordingTime() == 0) {
-            ui.add(body, ui.note("最近采样 " + date(report.lastSample, "HH:mm:ss")), 4);
+            ui.add(summary, ui.note("最近采样 " + date(report.lastSample, "HH:mm:ss")), 4);
         }
         if (report.longGaps > 0) {
             String pattern = period == DAY ? "HH:mm" : "M/d HH:mm";
-            ui.add(body, ui.note(gapNote(report) + "最近一次：" + date(report.lastGapStart, pattern)
+            ui.add(summary, ui.note(gapNote(report) + "最近一次：" + date(report.lastGapStart, pattern)
                     + " – " + date(report.lastGapEnd, pattern) + "，" + report.lastGapFromLevel + "% → "
                     + report.lastGapToLevel + "%。"), 4);
             if (report.pendingGaps > 0 && UsageCapture.allowed(app)) {
-                ui.add(body, button("补录缺失时长", 15, () -> confirmRecovery(report)), 4);
+                ui.add(summary, button("补录缺失时长", 15, () -> confirmRecovery(report)), 4);
             }
         }
-        if (report.interruptedTime > report.gapDuration) ui.add(body, ui.note("中断时长含跨时段缺口，只统计落在所选时段的部分，不拆分电量。"), 4);
-        if (report.interruptedTime > 0) ui.add(body, button("如何减少采样中断？", 14, app::backgroundSettings), 0);
+        if (report.interruptedTime > report.gapDuration) ui.add(summary, ui.note("中断时长含跨时段缺口，只统计落在所选时段的部分，不拆分电量。"), 4);
+        if (report.interruptedTime > 0) ui.add(summary, button("如何减少采样中断？", 14, app::backgroundSettings), 0);
+        if (report.range.daily) {
+            if (summary.getChildCount() != 0) ui.divider(summary, 4);
+            ui.add(summary, button("查看当天记录质量  ›", 14, () -> app.quality(report.range.first)), 0);
+        } else if (summary.getChildCount() == 0) body.removeView(summary);
     }
     private void samplingDetails(UsageReport report) {
         Sample a = report.longestFrom, b = report.longestTo;
@@ -296,7 +302,6 @@ final class UsagePage {
         Totals t = report.total;
         TextView ranking = report.apps.isEmpty() ? null : ui.text("", 18, ui.ink, true);
         hero(body, report, ranking);
-        if (daily != null) ui.add(body, button("查看当天记录质量  ›", 14, () -> app.quality(report.range.first)), 0);
         if (daily != null) {
             if (t.covered > 0) dailyCard(body, report, daily);
             ReportCards cards = new ReportCards(ui);
@@ -312,7 +317,7 @@ final class UsagePage {
             LinearLayout box = ui.card(body, 12);
             if (showStart) {
                 ui.add(box, ui.note(t.hasData() ? "记录已停止，以下仅包含已记录的时段。" : "开启连续记录后，才会统计解锁亮屏时间和用电变化。"), 0);
-                ui.add(box, button("开启连续记录", 15, app::setTracking), 0);
+                ui.add(box, button("开启连续记录", 15, app::startTracking), 0);
             } else if (!t.hasData()) {
                 ui.empty(box, "这个时段还没有有效记录", "停录期间不统计，采样中断时不估算掉电。");
             }

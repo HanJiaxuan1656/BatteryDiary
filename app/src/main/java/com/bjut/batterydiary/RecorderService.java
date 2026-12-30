@@ -40,7 +40,9 @@ public final class RecorderService extends Service {
     private HandlerThread timer;
     private Handler worker;
     private SamplingGuard guard;
-    private boolean stopped, awaitingUnplug, notificationFailed;
+    private boolean stopped, splitCharge, notificationFailed;
+    private long disconnectedAt = -1;
+    private int plugGeneration;
     private final AppOpsManager.OnOpChangedListener permissionChanged = (op, pkg) -> {
         if (!getPackageName().equals(pkg)) return;
         handler.post(() -> {
@@ -205,11 +207,20 @@ public final class RecorderService extends Service {
         String action = event == null ? null : event.getAction();
         boolean minute = Intent.ACTION_TIME_TICK.equals(action);
         boolean scheduled = !checkpoint && (event == null || minute);
-        boolean due = scheduled && stats.due(SystemClock.elapsedRealtime());
+        long elapsed = SystemClock.elapsedRealtime();
+        boolean due = scheduled && stats.due(elapsed);
         if (minute && !due) return;
-        // The sticky battery intent may still say "charging" immediately after unplugging.
-        if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) awaitingUnplug = true;
-        if (Intent.ACTION_POWER_CONNECTED.equals(action)) awaitingUnplug = false;
+        // 拔线广播可能先于电池状态更新。立即撤销提醒，并丢弃上一轮接电排队中的通知。
+        if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) {
+            plugGeneration++;
+            unplug();
+            disconnectedAt = elapsed;
+            splitCharge = last != null && last.plugged();
+        } else if (Intent.ACTION_POWER_CONNECTED.equals(action)
+                || (disconnectedAt >= 0 && elapsed - disconnectedAt >= Analysis.MINUTE)) {
+            // 快速拔插可能漏掉接电广播。最多等一个采样周期，再按系统读数另起一段。
+            disconnectedAt = -1;
+        }
         boolean batteryChange = Intent.ACTION_BATTERY_CHANGED.equals(action);
         Battery battery = readBattery(batteryChange ? event : null);
         if (battery == null) {
@@ -218,20 +229,29 @@ public final class RecorderService extends Service {
             return;
         }
         Sample s = battery.value;
-        if (!s.plugged()) awaitingUnplug = false; // The sticky state caught up.
+        if (!s.plugged()) {
+            disconnectedAt = -1;
+            splitCharge = false;
+        }
+        if (disconnectedAt >= 0) {
+            guard.arm(false, false);
+            return;
+        }
         // 只有定时任务可以越过刚保存的界面读数。重复电池广播不应推迟兜底闹钟。
-        boolean candidate = checkpoint ? last == null || s.time > last.time : Analysis.shouldRecord(last, s)
-                || (due && s.time > last.time);
+        boolean changed = Analysis.shouldRecord(last, s);
+        boolean candidate = splitCharge || changed || ((checkpoint || due) && s.time > last.time);
         // 快速前后台切换、切入分析页经常在同一秒连续触发现场保存。只合并同状态的
         // 界面读数；自动采样、开停、读写异常后的重试和任何状态变化都不能跳过。
-        boolean duplicate = candidate && checkpoint && "界面切换".equals(source) && last != null
-                && !Analysis.shouldRecord(last, s) && stats.canMergeCheckpoint(SystemClock.elapsedRealtime());
+        boolean duplicate = candidate && !splitCharge && !changed && checkpoint && "界面切换".equals(source)
+                && stats.canMergeCheckpoint(elapsed);
         boolean recorded = candidate && !duplicate;
         if (recorded) {
+            if (splitCharge) s = s.asBoundary();
+            splitCharge = false;
             save(s, source, checkpoint);
             last = s;
         }
-        boolean mayWake = !awaitingUnplug && s.plugged() && s.level < 100
+        boolean mayWake = s.plugged() && s.level < 100
                 && battery.status == BatteryManager.BATTERY_STATUS_CHARGING
                 && prefs(this).getBoolean(CHARGE_GUARD_KEY, false);
         guard.arm(mayWake, recorded);
@@ -240,7 +260,10 @@ public final class RecorderService extends Service {
         if (batteryChange && !recorded && queued != null && s == queued.value && battery.status == queued.status
                 && !(s.plugged() && s.level >= alertTarget(this) && prefs(this).getBoolean(ALERT_KEY, false))) return;
         queued = battery;
-        handler.post(() -> publish(battery, recorded));
+        int generation = plugGeneration;
+        handler.post(() -> {
+            if (generation == plugGeneration) publish(battery, recorded);
+        });
     }
 
     private void save(Sample s, String source, boolean checkpoint) {
@@ -253,7 +276,8 @@ public final class RecorderService extends Service {
 
     private Battery readBattery(Intent event) {
         try {
-            return event == null ? Battery.read(this, last == null) : Battery.onChange(this, event, last);
+            if (event == null) return Battery.read(this, last == null);
+            return splitCharge ? Battery.from(this, event, false) : Battery.onChange(this, event, last);
         } catch (RuntimeException unavailable) {
             Log.w(SamplingGuard.TAG, "Battery read failed", unavailable);
             return null;
@@ -265,18 +289,22 @@ public final class RecorderService extends Service {
         catch (RuntimeException unavailable) { Log.w(SamplingGuard.TAG, "Could not cancel reminder", unavailable); }
     }
 
+    private void unplug() {
+        latch.unplug();
+        if (wasPlugged) cancelAlert();
+        wasPlugged = false;
+    }
+
     private void publish(Battery battery, boolean recorded) {
         if (stopped) return;
         Sample s = battery.value;
-        if (recorded) BatteryWidget.refresh(this, battery);
         String label = s.level + "%  ·  " + battery.state();
+        // 暂停或恢复充电可能只改变状态，电量与电源均未变，无需额外写库。
+        if (recorded || !label.equals(shown)) BatteryWidget.refresh(this, battery);
         int target = alertTarget(this);
         // 拔线重置不依赖通知服务。系统暂时拒绝更新通知时，仍然继续落库，下一次可重试。
-        if (!s.plugged()) {
-            latch.update(s, false, target);
-            if (wasPlugged) cancelAlert();
-        }
-        wasPlugged = s.plugged();
+        if (!s.plugged()) unplug();
+        else wasPlugged = true;
         try {
             if (!label.equals(shown)) {
                 notifications.notify(ONGOING, ongoing(label));
@@ -315,7 +343,10 @@ public final class RecorderService extends Service {
         timer.quit();
         if (!discard) {
             Battery b = readBattery(null);
-            if (b != null && (last == null || b.value.time > last.time)) save(b.value, "结束记录", true);
+            if (b != null && (disconnectedAt < 0 || !b.value.plugged())
+                    && (last == null || b.value.time > last.time || splitCharge)) {
+                save(splitCharge && b.value.plugged() ? b.value.asBoundary() : b.value, "结束记录", true);
+            }
             Journal.get(this).event(prefs(this).getBoolean(RESUMABLE, false) ? "记录服务结束" : "手动停止记录");
             Journal.get(this).finishUsage();
         }

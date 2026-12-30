@@ -43,20 +43,25 @@ final class Pages {
 
     void overview(UsageReport today, UsageReport night, Runnable openToday, double factor) {
         LinearLayout hero = ui.card(body, body.getChildCount() == 0 ? 0 : 12);
-        ui.pad(hero, 18, 15);
+        ui.pad(hero, 18, 17);
         LinearLayout first = ui.row();
         LinearLayout lead = ui.column();
         TextView status = ui.text("", 14, LIME, true);
+        android.graphics.drawable.GradientDrawable dot = ui.shape(LIME, 4);
+        dot.setSize(ui.dp(7), ui.dp(7));
+        status.setCompoundDrawablesRelativeWithIntrinsicBounds(dot, null, null, null);
+        status.setCompoundDrawablePadding(ui.dp(7));
         ui.add(lead, status, 0);
-        TextView level = ui.number(57, WHITE);
+        TextView level = ui.number(64, WHITE);
+        level.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         level.setLetterSpacing(-.045f);
-        lead.addView(level, MATCH_PARENT, ui.dp(68));
+        lead.addView(level, MATCH_PARENT, ui.dp(76));
         // 服务可能刚重启且第一次落库就失败了。不能把同电量的上一段当成本次续航依据。
         List<Session> historyRows = sessions(rows, running && !Journal.get(app).error, now);
         Session latest = historyRows.isEmpty() ? null : historyRows.get(0);
         ui.weight(first, lead);
         ChargeDial dial = new ChargeDial(app);
-        int dialSize = Math.min(ui.dp(ui.compact ? 82 : 126), Math.round(app.getResources().getDisplayMetrics().widthPixels * .33f));
+        int dialSize = Math.min(ui.dp(ui.compact ? 90 : 136), Math.round(app.getResources().getDisplayMetrics().widthPixels * .35f));
         first.addView(dial, dialSize, dialSize);
         ui.add(hero, first, 0);
         ForecastView forecast = new ForecastView(ui, hero, lead, status, latest, running, factor, app::forecastReview);
@@ -74,16 +79,19 @@ final class Pages {
         TextView temp = ui.metric(metrics, "电池温度", true);
         TextView volts = ui.metric(metrics, "电压", true);
         TextView watts = ui.metric(metrics, "净功率", true);
-        TextView arrow = ui.text("", 14, LIME, true);
-        ui.pad(arrow, ui.compact ? 6 : 2, 0);
-        toggle.addView(arrow);
+        ImageView arrow = ui.icon(R.drawable.ic_expand, WHITE, 4);
+        arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        arrow.setBackground(ui.shape(0x22ffffff, 12));
+        LinearLayout.LayoutParams arrowSlot = new LinearLayout.LayoutParams(ui.dp(24), ui.dp(24));
+        if (ui.compact) arrowSlot.setMarginStart(ui.dp(10));
+        toggle.addView(arrow, arrowSlot);
         LinearLayout extra = ui.column();
         ui.pad(extra, 16, 10);
         extra.setBackground(ui.shape(ui.surface, 18));
         ui.add(hero, extra, 10);
         Runnable expand = () -> {
             extra.setVisibility(app.readingsOpen ? View.VISIBLE : View.GONE);
-            arrow.setText(app.readingsOpen ? "︿" : "﹀");
+            arrow.setRotation(app.readingsOpen ? 180 : 0);
             arrow.setContentDescription(app.readingsOpen ? "收起实时读数" : "展开实时读数");
             if (app.readingsOpen) showReadings(extra, lastReading);
         };
@@ -96,16 +104,17 @@ final class Pages {
         if (hasSummary) dailySummary(today, night, openToday);
         LinearLayout history = ui.card(body, 12);
         LinearLayout label = ui.row();
-        ui.weight(label, ui.text("近 6 小时", 17, ui.ink, true));
+        ui.weight(label, ui.heading("近 6 小时", R.drawable.ic_chart));
         label.addView(ui.text("查看趋势  ›", 14, ui.green, true));
         ui.add(history, label, 0);
         ui.action(history, ui.surface, 22, () -> {
             app.metric = 0; app.window = 0; app.trendFrom = app.trendTo = 0;
+            app.trendSelection = -1;
             app.navigate(1);
         });
         if (rows.size() < 2) {
-            ui.empty(history, rows.isEmpty() ? "还没有电量曲线" : "已记录第一个采样点",
-                    running ? "再记录一会儿，就能看到电量变化。" : "开启连续记录，从现在开始积累数据。");
+            ui.empty(history, R.drawable.ic_record, rows.isEmpty() ? "还没有电量曲线" : "已记录第一个采样点",
+                    running ? "再记录一会儿，就能看到电量变化。" : "打开上方的「连续记录」，开始记录电量变化。");
         } else {
             chart(history, new TrendChart(app, rows, Metric.LEVEL, now-6*HOUR, now, false), 142);
         }
@@ -119,7 +128,13 @@ final class Pages {
                 return;
             }
             Sample s = battery.value;
-            update(level, app.getString(R.string.level_percent, s.level));
+            String percent = app.getString(R.string.level_percent, s.level);
+            if (!percent.contentEquals(level.getText())) {
+                android.text.SpannableString styled = new android.text.SpannableString(percent);
+                styled.setSpan(new android.text.style.RelativeSizeSpan(.56f), percent.length()-1,
+                        percent.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                update(level, styled);
+            }
             dial.setLevel(s.level, s.plugged() && battery.status == android.os.BatteryManager.BATTERY_STATUS_CHARGING);
             update(temp, decimal(s.celsius(), 1, "°C"));
             update(volts, s.millivolts == Sample.NA ? "—" : decimal(s.millivolts/1000d, 2, " V"));
@@ -170,7 +185,7 @@ final class Pages {
     private void dailySummary(UsageReport today, UsageReport night, Runnable openToday) {
         LinearLayout card = ui.card(body, 12);
         LinearLayout label = ui.row();
-        ui.weight(label, ui.text("今日用电", 17, ui.ink, true));
+        ui.weight(label, ui.heading("今日用电", R.drawable.ic_usage));
         label.addView(ui.text("查看分析  ›", 14, ui.green, true));
         ui.add(card, label, 0);
         ui.action(card, ui.surface, 22, openToday);
@@ -186,20 +201,18 @@ final class Pages {
         if (today.recordingTime() > 0 || today.boundaryCount > 0) {
             TextView quality = ui.text("已记录 " + time(t.covered) + "  ·  今日覆盖 " + coverage(today) + "  ›", 13, ui.green, true);
             quality.setMinimumHeight(ui.dp(44));
-            quality.setGravity(Gravity.CENTER_VERTICAL);
-            ui.action(quality, 0, 12, () -> app.quality(null));
-            ui.add(card, quality, 2);
+            quality.setGravity(Gravity.CENTER);
+            ui.pad(quality, 8, 6);
+            ui.action(quality, ui.mint, 13, () -> app.quality(null));
+            ui.add(card, quality, 14);
             if (today.boundaryCount > 0) {
-                TextView blank = ui.note("记录段之间空白 " + today.boundaryCount
-                        + " 次，共 " + time(today.boundaryTime) + "，点此查看详情。");
-                ui.action(blank, 0, 10, () -> app.quality(null));
-                ui.add(card, blank, 6);
+                qualityLink(card, "记录段之间空白 " + today.boundaryCount
+                        + " 次，共 " + time(today.boundaryTime));
             }
-            if (today.interruptedTime > 0) ui.add(card, ui.note("今日采样中断 " + time(today.interruptedTime)
-                    + "，点此查看详情。"), 6);
+            if (today.interruptedTime > 0) qualityLink(card, "今日采样中断 " + time(today.interruptedTime));
         }
         if (night.total.offBattery == 0 && night.interruptedTime == 0) return;
-        ui.divider(card, 2);
+        ui.divider(card, 10);
         String period = date(night.range.from, "HH:mm") + " – " + date(night.range.to, "HH:mm");
         LinearLayout nightTitle = ui.compact ? ui.column() : ui.row();
         String caption = night.range.schedule.overnight() ? "昨夜待机" : "时段待机";
@@ -216,9 +229,22 @@ final class Pages {
                 + time(night.interruptedTime) + "。"), 4);
     }
 
+    private void qualityLink(LinearLayout card, String message) {
+        TextView link = ui.text(message + "  ·  查看详情  ›", 13, ui.heat, true);
+        link.setMinimumHeight(ui.dp(44));
+        link.setGravity(Gravity.CENTER_VERTICAL);
+        ui.action(link, 0, 10, () -> app.quality(null));
+        ui.add(card, link, 0);
+    }
+
     void trends() {
         ui.add(body, ui.segment(new String[]{"6 小时", "24 小时", "7 天"}, app.window,
-                i -> { app.window = i; app.trendFrom = app.trendTo = 0; app.reload(true); }), 0);
+                i -> {
+                    app.window = i;
+                    app.trendFrom = app.trendTo = 0;
+                    app.trendSelection = -1;
+                    app.reload(true);
+                }), 0);
         LinearLayout section = ui.column();
         ui.add(body, section, 14);
         renderTrend(section, new TrendWindow(rows, now - MainActivity.WINDOWS[app.window], now,
@@ -226,24 +252,22 @@ final class Pages {
     }
 
     private void renderTrend(LinearLayout section, TrendWindow window) {
-        renderTrend(section, window, null);
-    }
-
-    private void renderTrend(LinearLayout section, TrendWindow window, TrendChart previous) {
         // 全图随采样向前滚动，放大后记住绝对时间。各指标共享这个窗口和同一批原始读数。
         app.trendFrom = window.full() ? 0 : window.from;
         app.trendTo = window.full() ? 0 : window.to;
         section.removeAllViews();
         LinearLayout box = ui.card(section, 0);
-        ui.add(box, ui.segment(new String[]{"电量", "温度", "净功率"}, app.metric,
+        ui.add(box, ui.metricSelector(new String[]{"电量", "温度", "净功率"}, app.metric,
                 i -> { app.metric = i; renderTrend(section, window); }), 0);
         Metric metric = Metric.values()[app.metric];
         if (rows.isEmpty()) {
-            ui.empty(box, "这个时段没有记录", running ? "可切换时间范围查看其他记录。" : "到概览开启连续记录，或选择其他时段。");
+            app.trendSelection = -1;
+            ui.empty(box, "这个时段没有记录", running ? "可切换时间范围查看其他记录。" : "开启连续记录后，电量变化会显示在这里。");
+            if (!running) startButton(box);
             return;
         }
         TrendChart plot = new TrendChart(app, rows, metric, window);
-        plot.restoreFocus(previous);
+        plot.bindSelection(app.trendSelection, time -> app.trendSelection = time);
         chart(box, plot, 236);
         LinearLayout legend = ui.row();
         legend.addView(ui.text("▬ 充电  ", 12, ui.green, true));
@@ -257,10 +281,13 @@ final class Pages {
             tools.setBackground(ui.shape(app.getColor(R.color.segment), 14));
             trendButton(tools, "‹", "向前移动半屏", window.from > window.start, () -> renderTrend(section, window.move(-1)));
             trendButton(tools, "缩小", "缩小", !window.full(),
-                    () -> renderTrend(section, window.zoom(false, plot.zoomFocus()), plot));
-            trendButton(tools, "还原", "还原全部时段", !window.full(), () -> renderTrend(section, window.reset()));
+                    () -> renderTrend(section, window.zoom(false, plot.zoomFocus())));
+            trendButton(tools, "还原", "还原全部时段", !window.full(), () -> {
+                app.trendSelection = -1;
+                renderTrend(section, window.reset());
+            });
             trendButton(tools, "放大", "放大", window.to - window.from > TrendWindow.MIN_SPAN,
-                    () -> renderTrend(section, window.zoom(true, plot.zoomFocus()), plot));
+                    () -> renderTrend(section, window.zoom(true, plot.zoomFocus())));
             trendButton(tools, "›", "向后移动半屏", window.to < window.end, () -> renderTrend(section, window.move(1)));
             ui.add(box, tools, 14);
             ui.add(box, ui.note("横滑查看读数，点放大查看细节。"), 8);
@@ -292,7 +319,7 @@ final class Pages {
             return;
         }
         LinearLayout card = ui.card(body, 12);
-        heading(card, cycle.fromFull ? "上次充满后" : "最近一次充电后");
+        ui.add(card, ui.heading(cycle.fromFull ? "上次充满后" : "最近一次充电后", R.drawable.ic_charge), 0);
         ui.add(card, ui.note(date(cycle.start.time, "M/d HH:mm") + " 拔线 " + cycle.start.level + "%  ·  截至 "
                 + date(cycle.end.time, "M/d HH:mm")), 5);
         LinearLayout metrics = ui.row();
@@ -355,7 +382,7 @@ final class Pages {
             boolean down = app.filter == 0 && older != null && adjacent(older.last, s.first)
                     && day.equals(date(older.first.time, "M 月 d 日   E"));
             newer = s.first;
-            if (!day.equals(previous)) ui.add(list, ui.text(day, 14, ui.muted, true), 20);
+            if (!day.equals(previous)) ui.add(list, ui.text(day, 14, ui.muted, true), 18);
             previous = day;
             int brief = app.filter == 0 ? briefSwitches(history, index) : 0;
             if (brief > 0 && date(history.get(index - 1).first.time, "yyyyMMdd")
@@ -383,7 +410,15 @@ final class Pages {
             String end = s.running ? "现在" : date(s.last.time, day.equals(date(s.last.time, "M 月 d 日   E")) ? "HH:mm" : "M/d HH:mm");
             ui.add(label, ui.note(date(s.first.time,"HH:mm") + " – " + end + "   ·   " + duration(s.duration())), 5);
             ui.weight(tile, label);
-            tile.addView(ui.text("›", 22, ui.muted, false));
+            if (!ui.compact && s.change() != 0) {
+                boolean gain = s.change() > 0;
+                TextView change = ui.text((gain ? "+" : "−") + Math.abs(s.change()) + "%", 13,
+                        gain ? ui.green : ui.blue, true);
+                change.setBackground(ui.shape(gain ? ui.mint : ui.blueTint, 10));
+                ui.pad(change, 8, 5);
+                tile.addView(change);
+            }
+            tile.addView(ui.text("  ›", 20, ui.muted, false));
             ui.action(tile, ui.surface, 19, () -> details(s));
             LinearLayout entry = ui.row();
             entry.addView(new DiaryRail(ui, up, down, plugged ? ui.green : app.getColor(R.color.blue)), ui.dp(24), MATCH_PARENT);
@@ -392,8 +427,20 @@ final class Pages {
             entry.addView(tile, slot);
             ui.add(list, entry, 0);
         }
-        if (count == 0) ui.empty(ui.card(list, 14), "暂无符合条件的日记",
-                running ? "充电和放电会分别记录。" : "开启连续记录后，电源状态变化会自动分段。");
+        if (count == 0) {
+            LinearLayout empty = ui.card(list, 14);
+            ui.empty(empty, R.drawable.ic_journal, "暂无符合条件的日记",
+                    running ? "充电和放电会分别记录。" : "开启连续记录后，电源状态变化会自动分段。");
+            if (!running) startButton(empty);
+        }
+    }
+
+    private void startButton(LinearLayout card) {
+        TextView start = ui.text("开启连续记录", 15, ui.onGreen, true);
+        start.setGravity(Gravity.CENTER);
+        start.setMinimumHeight(ui.dp(48));
+        ui.action(start, ui.green, 15, app::startTracking);
+        ui.add(card, start, 8);
     }
 
     private void showSwitches(List<Session> events) {
@@ -478,7 +525,7 @@ final class Pages {
     private void recentCharges(List<ChargeRecord> charges) {
         LinearLayout card = ui.card(body, 12);
         LinearLayout header = ui.row();
-        ui.weight(header, ui.text("充电记录", 17, ui.ink, true));
+        ui.weight(header, ui.heading("充电记录", R.drawable.ic_charge));
         if (!charges.isEmpty()) {
             header.addView(ui.text("全部 " + charges.size() + " 段  ›", 14, ui.green, true));
             ui.action(header, 0, 12, () -> {
@@ -567,7 +614,7 @@ final class Pages {
         }
         recentCharges(capacity.charges);
         LinearLayout info = ui.card(body, 12);
-        heading(info, "电池容量");
+        ui.add(info, ui.heading("电池容量", R.drawable.ic_record), 0);
         LinearLayout edit = ui.row();
         ui.pad(edit, 0, 15);
         ui.weight(edit, ui.text("设计容量", 14, ui.muted, false));
@@ -580,7 +627,7 @@ final class Pages {
                 + " 个百分点，且首尾电荷读数有效。结束后按电荷增量与电量变化估算，取最近最多 " + Capacity.WINDOW + " 段的中位数。");
         if (capacity.inferred) ui.add(info, ui.note("部分记录的电荷单位疑似为 mAh，已结合设计容量和多个电量点核对。估算仅供参考。"), 8);
         LinearLayout system = ui.card(body, 12);
-        heading(system, "系统报告");
+        ui.add(system, ui.heading("系统报告", R.drawable.ic_health), 0);
         TextView state = ui.pair(system, "电池状态", "");
         ui.divider(system);
         TextView cycles = ui.pair(system, "循环次数", "");

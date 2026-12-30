@@ -201,6 +201,30 @@ public class AndroidTest {
         assertTrue(find(content(),"6 小时",true).isSelected());
     }
 
+    @Test public void selectionFollowsTheSameReadingAcrossMetricsAndRefreshes() throws Exception {
+        long start = System.currentTimeMillis() - 34*min;
+        for (int i = 0; i <= 30; i++) journal.add(new Sample(start+i*min,90-i,0,290+i,
+                4000, i == 0 ? Sample.NA : -1000000,4000000,i==0,Sample.UNLOCKED));
+        read();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("趋势"); shows("有效采样"); settleLayout();
+        touchChart(trend(),MotionEvent.ACTION_DOWN,0);
+        touchChart(trend(),MotionEvent.ACTION_UP,0);
+        assertEquals(start,trend().zoomFocus());
+        click("温度");
+        assertEquals(start,trend().zoomFocus());
+        assertTrue(trend().getContentDescription().toString().endsWith("29.0°C"));
+        journal.add(videoSample(start+31*min,59,false));
+        await(() -> find(content(),"有效采样") != null && trend().count == 32);
+        assertEquals(start,trend().zoomFocus());
+        screen.recreate(); shows("有效采样");
+        assertEquals(start,trend().zoomFocus());
+        click("净功率");
+        assertFalse(trend().getContentDescription().toString().contains("选中"));
+        click("6 小时"); shows("有效采样");
+        assertFalse(trend().getContentDescription().toString().contains("选中"));
+    }
+
     @Test public void chartPowerStripBreaksAtGapsAndRestartsEvenWithoutSensorReadings() {
         List<Sample> rows = java.util.Arrays.asList(
                 new Sample(0,60,1,Sample.NA,3900,0,0,true),
@@ -230,6 +254,21 @@ public class AndroidTest {
         TrendChart single = new TrendChart(app,rows,TrendChart.Metric.LEVEL,gap.move(-1));
         assertEquals(1,single.count); assertEquals(70,single.min,0);
     }
+    @Test public void chartDoesNotShadeInterruptionsOrRecorderBoundaries() {
+        List<Sample> rows = java.util.Arrays.asList(
+                videoSample(0,82,true), videoSample(10*min,80,false),
+                videoSample(30*min,77,false), videoSample(40*min,75,true), videoSample(50*min,72,false));
+        TrendChart plot = new TrendChart(app,rows,TrendChart.Metric.LEVEL,0,50*min,false);
+        plot.layout(0,0,900,600);
+        Bitmap image = Bitmap.createBitmap(900,600,Bitmap.Config.ARGB_8888);
+        plot.draw(new Canvas(image));
+        Ui ui = new Ui(app);
+        int left = ui.dp(38), width = 900-ui.dp(6)-left;
+        for (int t : new int[]{5,45}) assertNotEquals(0,image.getPixel(left+width*t/50,360));
+        for (int t : new int[]{20,35}) assertEquals(0,image.getPixel(left+width*t/50,360));
+        image.recycle();
+    }
+
     @Test public void chartDragDoesNotRescanAWeekOfReadingsOnEveryFrame() {
         // 用访问次数而非机器耗时做回归门槛：每分钟一条，包含七天首尾。
         int[] reads = {0};
@@ -1029,6 +1068,68 @@ public class AndroidTest {
         } finally { service.onDestroy(); }
         assertFalse(RecorderService.running());
     }
+    @Test public void unplugCancelsReminderBeforeStickyStateCatchesUpAndRearmsOnReconnect() throws Exception {
+        RecorderService.prefs(app).edit().putBoolean(RecorderService.ALERT_KEY,true).commit();
+        NotificationManager nm = app.getSystemService(NotificationManager.class);
+        shadowOf(nm).setNotificationsEnabled(true);
+        app.sendStickyBroadcast(reading(82,1));
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(),0,1);
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNotNull(shadowOf(nm).getNotification(2));
+            app.sendBroadcast(new Intent(Intent.ACTION_POWER_DISCONNECTED));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNull(shadowOf(nm).getNotification(2));
+            app.sendStickyBroadcast(reading(83,1));
+            RecorderService.checkpoint();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNull(shadowOf(nm).getNotification(2));
+            app.sendBroadcast(new Intent(Intent.ACTION_POWER_CONNECTED));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNotNull(shadowOf(nm).getNotification(2));
+            List<Sample> rows = read();
+            assertTrue(rows.size() >= 2 && rows.get(rows.size()-1).boundary);
+        } finally { service.onDestroy(); }
+    }
+
+    @Test public void missingReconnectSignalCannotBlockFutureSampling() throws Exception {
+        app.sendStickyBroadcast(reading(73,1));
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(),0,1);
+            int before = read().size();
+            app.sendBroadcast(new Intent(Intent.ACTION_POWER_DISCONNECTED));
+            shadowOf(Looper.getMainLooper()).idle();
+            RecorderService.checkpoint();
+            assertEquals(before,read().size());
+            ShadowSystemClock.simulateDeepSleep(java.time.Duration.ofMinutes(1));
+            app.sendBroadcast(new Intent(Intent.ACTION_TIME_TICK));
+            shadowOf(Looper.getMainLooper()).idle();
+            List<Sample> rows = read();
+            assertEquals(before+1,rows.size());
+            assertTrue(rows.get(before).boundary);
+            assertTrue(rows.get(before).plugged());
+        } finally { service.onDestroy(); }
+    }
+
+    @Test public void pausedChargingRefreshesWidgetWithoutSavingDuplicateReading() throws Exception {
+        org.robolectric.shadows.ShadowAppWidgetManager widgets = shadowOf(AppWidgetManager.getInstance(app));
+        int id = widgets.createWidget(BatteryWidget.class,R.layout.battery_widget);
+        app.sendStickyBroadcast(reading(73,1));
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(),0,1);
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNotNull(find(widgets.getViewFor(id),"充电中"));
+            int before = read().size();
+            app.sendStickyBroadcast(reading(73,1).putExtra(EXTRA_STATUS,BATTERY_STATUS_NOT_CHARGING));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNotNull(find(widgets.getViewFor(id),"暂停充电"));
+            assertEquals(before, read().size());
+        } finally { service.onDestroy(); }
+    }
+
     private boolean guardReplaced(ScheduledAlarm fired) {
         // 后台线程触发时会撤下旧任务再登记新任务。每轮只读取一次，避免两次查询之间
         // 正好清掉旧监听器，导致测试解引用空值；仍须确认唯一的新任务已经重新安排。
@@ -1389,6 +1490,35 @@ public class AndroidTest {
         ((View)body.getParent()).scrollTo(0,body.getHeight());
         draw("settings-about");
     }
+    @Test public void emptyPageShortcutsStartRecordingOnlyOnRequest() throws Exception {
+        shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS);
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        for (String page : new String[]{"趋势","日记"}) {
+            click(page); shows("开启连续记录");
+            assertNull(shadowOf(app).getNextStartedService());
+            click("开启连续记录");
+            assertEquals(RecorderService.class.getName(),shadowOf(app).getNextStartedService().getComponent().getClassName());
+        }
+        View start = find(content(),"开启连续记录");
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(),0,1);
+            start.performClick();
+            assertTrue(RecorderService.running());
+            assertNull(shadowOf(app).getNextStartedService());
+        } finally { service.onDestroy(); }
+    }
+
+    @Test public void calendarChangeRefreshesAnIdlePageWithoutStartingRecorder() throws Exception {
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("分析"); shows("按日");
+        View original = find(content(),"按日",true);
+        app.sendBroadcast(new Intent(Intent.ACTION_DATE_CHANGED));
+        await(() -> find(content(),"按日",true) != null && find(content(),"按日",true) != original);
+        assertNull(shadowOf(app).getNextStartedService());
+        assertTrue(read().isEmpty());
+    }
+
     @Test public void previewIsIsolatedAndHasNoInternetOrInstallerPermission() throws Exception {
         PackageInfo info = app.getPackageManager().getPackageInfo(app.getPackageName(),
                 android.content.pm.PackageManager.GET_PERMISSIONS);
@@ -1500,6 +1630,44 @@ public class AndroidTest {
         assertEquals(last - today.recentDays(7).from, compare.get().week.interruptedTime);
         assertEquals(last - first, compare.get().month.interruptedTime);
     }
+    @Test public void overviewInterruptionOpensQualityAndReturnsToOverview() throws Exception {
+        long now = System.currentTimeMillis();
+        journal.add(videoSample(now-2*Analysis.HOUR,90,true));
+        journal.add(videoSample(now,75,false));
+        read();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        shows("今日采样中断");
+        assertTrue(find(content(),"今日采样中断").performClick());
+        shows("存在采样中断");
+        screen.get().onBackPressed(); shows("今日用电");
+        click("今日用电"); shows("按日");
+    }
+
+    @Test public void clockRollbackCannotConnectSamplesAcrossAnExcludedReading() throws Exception {
+        long now = System.currentTimeMillis();
+        journal.add(videoSample(now-8*min,80,true));
+        journal.add(videoSample(now+Analysis.HOUR,70,false));
+        journal.add(videoSample(now-4*min,65,false));
+        List<Sample> data = read();
+        assertEquals(2,data.size());
+        assertTrue(data.get(1).boundary);
+        assertEquals(2,Analysis.sessions(data,false,now).size());
+        AtomicReference<DiaryArchive> snapshot = new AtomicReference<>();
+        journal.snapshot(false,snapshot::set);
+        await(() -> snapshot.get() != null);
+        assertTrue(snapshot.get().rows.get(1).boundary);
+        journal.add(videoSample(now-7*Analysis.HOUR,76,true));
+        journal.add(videoSample(now-min,64,false));
+        AtomicReference<Journal.Overview> home = new AtomicReference<>();
+        journal.overview(6*Analysis.HOUR,0,home::set);
+        await(() -> home.get() != null);
+        assertTrue(home.get().recent.get(2).boundary);
+        AtomicReference<List<Sample>> shortView = new AtomicReference<>();
+        journal.load(now-6*Analysis.HOUR,0,shortView::set);
+        await(() -> shortView.get() != null);
+        assertTrue(shortView.get().get(2).boundary);
+    }
+
     @Test public void delayedScreenOffSamplesKeepFullCoverageAndShowLongestInterval() throws Exception {
         long t = yesterday().from + 3*Analysis.HOUR;
         long[] offsets = {0, min, 6*min + 53000, 10*min};

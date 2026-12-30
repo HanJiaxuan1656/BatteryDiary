@@ -213,11 +213,12 @@ final class Analysis {
     /** Once per plug-in, even if the level drops or the user edits the target. */
     static final class Alert {
         private boolean sent;
+        void unplug() { sent = false; }
         boolean pending(Sample s, int target) {
             return !sent && s.plugged() && s.level >= target;
         }
         boolean update(Sample s, boolean enabled, int target) {
-            if (!s.plugged()) sent = false;
+            if (!s.plugged()) unplug();
             if (!enabled || !pending(s, target)) return false;
             sent = true;
             return true;

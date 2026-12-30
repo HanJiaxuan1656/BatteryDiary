@@ -3,7 +3,10 @@ package com.bjut.batterydiary;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -41,6 +44,13 @@ public final class MainActivity extends Activity {
     private static final int ALERT_REQUEST = 80, TRACK_REQUEST = 81, UPDATE_REQUEST = 82;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable journalChanged = this::onJournalChanged;
+    // 静置在概览或分析时也要跨日，停录后没有新采样来推动刷新。
+    private final BroadcastReceiver clockChanged = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (!visible || page == SETTINGS || page == BACKGROUND) return;
+            reload(false);
+        }
+    };
     private Journal.PageRead pageRead;
     private boolean visible, settingsRunning, entering;
     private TextView waiting;
@@ -84,7 +94,7 @@ public final class MainActivity extends Activity {
     private java.time.LocalDate qualityDate;
     int metric, window = 1, filter, limit = 30;
     boolean readingsOpen;
-    long trendFrom, trendTo;
+    long trendFrom, trendTo, trendSelection = -1;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -99,6 +109,7 @@ public final class MainActivity extends Activity {
             readingsOpen = state.getBoolean("readingsOpen");
             trendFrom = state.getLong("trendFrom");
             trendTo = state.getLong("trendTo");
+            trendSelection = state.getLong("trendSelection", -1);
             int[] saved = state.getIntArray("offsets");
             if (saved != null && saved.length == offsets.length) offsets = saved;
             restoreY = offsets[page];
@@ -121,7 +132,6 @@ public final class MainActivity extends Activity {
             });
         }
         header = ui.row();
-        ui.pad(header, 18, 7);
         ui.add(root, header, 0);
         scroll = new ScrollView(this) {
             @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
@@ -135,17 +145,27 @@ public final class MainActivity extends Activity {
         };
         scroll.setVerticalScrollBarEnabled(false);
         body = ui.column();
-        int margin = Math.max(ui.dp(16), (getResources().getDisplayMetrics().widthPixels - ui.dp(580)) / 2);
-        body.setPadding(margin, ui.dp(4), margin, ui.dp(28));
         scroll.addView(body, MATCH_PARENT, WRAP_CONTENT);
         root.addView(scroll, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
         ui.divider(root);
         tabs = ui.row();
         tabs.setBackgroundColor(ui.surface);
-        ui.pad(tabs, 6, 5);
         ui.add(root, tabs, 0);
+        // 横屏、平板和分屏按扣除系统栏后的可用宽度对齐标题、正文和导航。
+        scroll.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (r - l != oldR - oldL) alignContent(r - l);
+        });
+        alignContent(getResources().getDisplayMetrics().widthPixels);
         setContentView(root);
         chrome();
+    }
+
+    private void alignContent(int width) {
+        int margin = Math.max(ui.dp(16), (width - ui.dp(580)) / 2);
+        body.setPadding(margin, ui.dp(4), margin, ui.dp(28));
+        header.setPadding(margin, ui.dp(8), margin, ui.dp(8));
+        int nav = margin - ui.dp(10);
+        tabs.setPadding(nav, ui.dp(6), nav, ui.dp(6));
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
@@ -157,6 +177,7 @@ public final class MainActivity extends Activity {
         out.putBoolean("readingsOpen", readingsOpen);
         out.putLong("trendFrom", trendFrom);
         out.putLong("trendTo", trendTo);
+        out.putLong("trendSelection", trendSelection);
         out.putInt("page", page); out.putInt("previous", previous);
         out.putInt("guideFrom", guideFrom);
         out.putInt("qualityFrom", qualityFrom);
@@ -167,6 +188,10 @@ public final class MainActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         visible = true;
+        IntentFilter clock = new IntentFilter(Intent.ACTION_DATE_CHANGED);
+        clock.addAction(Intent.ACTION_TIME_CHANGED);
+        clock.addAction(Intent.ACTION_TIMEZONE_CHANGED);
+        registerReceiver(clockChanged, clock);
         BatteryWidget.refresh(this, null);
         checkpoint();
         journal.listener = journalChanged;
@@ -180,6 +205,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onStop() {
         visible = false;
+        unregisterReceiver(clockChanged);
         if (journal.listener == journalChanged) journal.listener = null;
         if (!isChangingConfigurations()) checkpoint();
         ++request;
@@ -266,9 +292,16 @@ public final class MainActivity extends Activity {
         header.removeAllViews();
         boolean subpage = page == SETTINGS || page >= BACKGROUND;
         if (subpage) header.addView(headerButton(R.drawable.ic_back, "返回", this::onBackPressed));
-        TextView title = ui.text(page == 0 ? getString(R.string.app_name) : TITLES[page], 25, ui.ink, true);
+        boolean brand = page == 0 && !ui.compact;
+        if (brand) {
+            ImageView mark = ui.icon(R.drawable.ic_charge, LIME, 6);
+            mark.setBackground(ui.shape(PINE, 12));
+            header.addView(mark, ui.dp(34), ui.dp(34));
+        }
+        TextView title = ui.text(page == 0 ? getString(R.string.app_name) : TITLES[page],
+                ui.compact ? 21 : 24, ui.ink, true);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        if (subpage) title.setPadding(ui.dp(12), 0, 0, 0);
+        if (subpage || brand) title.setPadding(ui.dp(10), 0, 0, 0);
         ui.weight(header, title);
         reportBack = page == USAGE ? headerAction("", usage::returnToReport) : null;
         syncReportBack();
@@ -281,10 +314,11 @@ public final class MainActivity extends Activity {
             int index = i == 4 ? USAGE : i, color = page == index ? ui.green : ui.muted;
             LinearLayout item = ui.column();
             item.setGravity(Gravity.CENTER);
-            ImageView icon = ui.icon(ICONS[i], color, 5);
-            if (index == page) icon.setBackground(ui.shape(ui.mint, 16));
-            item.addView(icon, ui.dp(54), ui.dp(33));
+            ImageView icon = ui.icon(ICONS[i], index == page ? ui.onGreen : color, 5);
+            if (index == page) icon.setBackground(ui.shape(ui.green, 17));
+            item.addView(icon, ui.dp(52), ui.dp(33));
             TextView caption = ui.text(TABS[i], 12, color, page == index);
+            caption.setPadding(0, ui.dp(3), 0, 0);
             caption.setGravity(Gravity.CENTER);
             item.addView(caption);
             item.setMinimumHeight(ui.dp(56));
@@ -294,7 +328,7 @@ public final class MainActivity extends Activity {
         }
     }
     private View headerButton(int icon, String label, Runnable click) {
-        ImageView button = ui.icon(icon, ui.ink, 12);
+        ImageView button = ui.icon(icon, ui.ink, 13);
         button.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         button.setContentDescription(label);
         ui.action(button, ui.surface, 24, click);
@@ -434,14 +468,14 @@ public final class MainActivity extends Activity {
             if (needsResume(this)) stopRecording(this);
             reload(false);
         });
-        ui.action(resume, ui.mint, 14, () -> { if (needsResume(this)) setTracking(); });
+        ui.action(resume, ui.mint, 14, () -> { if (needsResume(this)) startTracking(); });
         ui.add(card, actions, 12);
     }
 
-    void setTracking() {
+    void startTracking() {
+        if (running()) return;
         if (journal.restoring()) { message("正在恢复日记，请稍后再开启记录。"); return; }
         Intent service = new Intent(this, RecorderService.class);
-        if (running()) { stopRecording(this); return; }
         try {
             startForegroundService(service);
             if (needsPermission()) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, TRACK_REQUEST);
@@ -504,8 +538,9 @@ public final class MainActivity extends Activity {
     void controls(LinearLayout parent, int gap) {
         LinearLayout box = ui.card(parent, gap);
         ui.pad(box, 16, 3);
-        toggle(box, R.drawable.ic_record, "连续记录", running() ? new BackgroundGuide(this, ui).hint() : "记录电池趋势、亮屏时间与用电日记",
-                running(), this::setTracking);
+        boolean recording = running();
+        toggle(box, R.drawable.ic_record, "连续记录", recording ? new BackgroundGuide(this, ui).hint() : "记录电池趋势、亮屏时间与用电日记",
+                recording, recording ? () -> stopRecording(this) : this::startTracking);
         ui.divider(box);
         boolean on = preferences.getBoolean(ALERT_KEY, false);
         boolean blocked = on && !canAlert(this);
@@ -515,11 +550,11 @@ public final class MainActivity extends Activity {
                 on && !blocked, blocked ? this::notificationSettings : this::changeAlert);
         if (page == SETTINGS) {
             ui.divider(box);
-            actionRow(box, "充电提醒阈值", ui.green, this::chooseTarget);
+            actionRow(box, "充电提醒阈值", ui.ink, alertTarget(this) + "%", this::chooseTarget);
             ui.divider(box);
             LinearLayout night = ui.compact ? ui.column() : ui.row();
             ui.pad(night, 0, 14);
-            TextView schedule = ui.text("夜间待机时段", 15, ui.green, true);
+            TextView schedule = ui.text("夜间待机时段", 15, ui.ink, true);
             if (ui.compact) ui.add(night, schedule, 0); else ui.weight(night, schedule);
             night.addView(ui.text(NightSettings.read(this).label() + "  ›", 14, ui.muted, false));
             ui.action(night, 0, 10, this::editNight);
@@ -576,19 +611,19 @@ public final class MainActivity extends Activity {
     }
     private void toggle(LinearLayout box, int resource, String title, String detail, boolean checked, Runnable click) {
         LinearLayout row = ui.row();
-        ui.pad(row, 0, page == 0 ? 8 : 12);
-        ImageView icon = ui.icon(resource, ui.green, 8);
-        icon.setBackground(ui.shape(ui.mint, 14));
+        ui.pad(row, 0, page == 0 ? 11 : 12);
+        boolean reminder = resource == R.drawable.ic_bell;
+        ImageView icon = ui.icon(resource, reminder ? ui.blue : ui.green, 8);
+        icon.setBackground(ui.shape(reminder ? ui.blueTint : ui.mint, 14));
         row.addView(icon, ui.dp(38), ui.dp(38));
         LinearLayout copy = ui.column();
         ui.pad(copy, 10, 0);
         ui.add(copy, ui.text(title, 15, ui.ink, true), 0);
-        if (page != 0 || resource != R.drawable.ic_bell || preferences.getBoolean(ALERT_KEY, false) && !checked) {
+        if (page != 0 || !reminder || preferences.getBoolean(ALERT_KEY, false) && (!checked || !running())) {
             ui.add(copy, ui.text(detail, 12, ui.muted, false), 3);
         }
         ui.weight(row, copy);
-        Switch control = new Switch(this);
-        control.setChecked(checked);
+        Switch control = ui.switchControl(checked);
         control.setOnCheckedChangeListener((button, requested) -> {
             // A thumb drag changes the value without a click. Keep the confirmed
             // state until the service or the permission dialog reports the result.
@@ -613,7 +648,10 @@ public final class MainActivity extends Activity {
         else updates.start();
     }
     private void section(String title, int gap) {
-        ui.add(body, ui.text(title, 14, ui.muted, true), gap);
+        TextView label = ui.text(title, 15, ui.ink, true);
+        label.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        ui.pad(label, 4, 2);
+        ui.add(body, label, gap);
     }
     private void settings() {
         settingsRunning = running();
@@ -643,6 +681,8 @@ public final class MainActivity extends Activity {
                     clearHistory(this);
                     offsets = new int[TITLES.length];
                     limit = 30;
+                    trendFrom = trendTo = 0;
+                    trendSelection = -1;
                     usage = new UsagePage(this, ui, null);
                     navigate(0);
                 }).show());
@@ -665,9 +705,13 @@ public final class MainActivity extends Activity {
                 : "检查更新和下载时会连接 GitHub，不上传电池或应用数据。"), 6);
     }
     void actionRow(LinearLayout box, String title, int color, Runnable click) {
+        actionRow(box, title, color, null, click);
+    }
+    private void actionRow(LinearLayout box, String title, int color, String value, Runnable click) {
         LinearLayout row = ui.row();
         ui.pad(row, 0, 14);
         ui.weight(row, ui.text(title, 15, color, true));
+        if (value != null) row.addView(ui.text(value + "  ", 15, ui.green, true));
         row.addView(ui.text("›", 20, ui.muted, false));
         ui.action(row, 0, 10, click);
         ui.add(box, row, 0);

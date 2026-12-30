@@ -2,8 +2,10 @@ package com.bjut.batterydiary;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.Shader;
 import android.view.MotionEvent;
 import android.view.View;
 import java.util.List;
@@ -26,6 +28,8 @@ final class TrendChart extends View {
     private final ChartCursor cursor = new ChartCursor(this);
     private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path line = new Path();
+    private final Path area = new Path();
+    private Shader shade;
     private final Path charging = new Path(), discharging = new Path();
     private final List<Sample> points;
     private final Metric metric;
@@ -34,6 +38,7 @@ final class TrendChart extends View {
     private final float d;
     private final boolean interactive, timeline;
     private int selected = -1;
+    private java.util.function.LongConsumer selection;
     // 只索引本指标有效的采样点。趋势图持有的是本次查询的快照，不会原地追加数据。
     private final int[] valid;
     private boolean ordered = true;
@@ -42,7 +47,7 @@ final class TrendChart extends View {
     private String focusLabel;
     private final String description;
     private final double[] speeds;
-    private float low, high;
+    private float low, high, axisWidth;
     double min = Double.NaN, max = Double.NaN;
     int count;
     boolean inferredPower, unknownPower;
@@ -99,6 +104,9 @@ final class TrendChart extends View {
         this.start = trim ? Math.max(start, earliest - margin) : start;
         this.end = Math.max(this.start + 1, trim ? Math.min(end, latest + margin) : end);
         String pattern = this.end - this.start >= Analysis.DAY ? "M/d HH:mm" : "HH:mm";
+        if (this.end - this.start < 2 * Analysis.MINUTE) pattern = "HH:mm:ss";
+        axisWidth = (metric == Metric.SPEED ? 60 : 38) * d;
+        ink.setTextSize(11*d);
         for (int i = 0; i <= 2; i++) timeLabels[i] = date(this.start + (this.end - this.start) * i / 2, pattern);
         if (count != 0) {
             if (metric == Metric.LEVEL) {
@@ -115,6 +123,7 @@ final class TrendChart extends View {
             for (int i = 0; i <= 2; i++) {
                 float value = low + (high - low) * i / 2;
                 scaleLabels[i] = decimal(value, value % 1 == 0 ? 0 : 1, metric.unit);
+                axisWidth = Math.max(axisWidth, ink.measureText(scaleLabels[i]) + 7*d);
             }
             description = metric.name + "最低 " + metric.format(min) + "，最高 " + metric.format(max);
             updateFocus(-1);
@@ -132,8 +141,8 @@ final class TrendChart extends View {
         if (metric == Metric.POWER) return s.watts();
         return s.level;
     }
-    private float left() { return (metric == Metric.SPEED ? 60 : 38)*d; }
-    private float right() { return getWidth() - 6*d; }
+    private float left() { return axisWidth; }
+    private float right() { return getWidth() - 8*d; }
     private float top() { return (interactive ? 32 : 13)*d; }
     private float bottom() { return getHeight() - (timeline ? 40 : 27)*d; }
     private float x(Sample s) { return left() + (right()-left()) * (float)(s.time-start) / (end-start); }
@@ -150,8 +159,15 @@ final class TrendChart extends View {
         super.onSizeChanged(w, h, oldW, oldH);
         if (timeline) buildTimeline();
         line.rewind();
+        area.rewind();
+        // 每条连续曲线独立封闭到基线，停录、传感器缺失及跨段的位置保持透明。
+        boolean fill = metric != Metric.SPEED && count > 1 && bottom() > top();
+        int rgb = plotColor & 0x00ffffff;
+        shade = fill ? new LinearGradient(0, top(), 0, bottom(), rgb | 0x3c000000,
+                rgb | 0x03000000, Shader.TileMode.CLAMP) : null;
         float[] dots = new float[2 * count];
         int length = 0;
+        float lastX = 0;
         for (int j = 0; j < count; j++) {
             int i = valid[j];
             Sample s = points.get(i);
@@ -160,10 +176,17 @@ final class TrendChart extends View {
                 line.lineTo(px, py);
             } else {
                 line.moveTo(px, py);
+                if (fill) {
+                    if (j > 0) { area.lineTo(lastX, bottom()); area.close(); }
+                    area.moveTo(px, bottom());
+                }
                 dots[length++] = px;
                 dots[length++] = py;
             }
+            if (fill) area.lineTo(px, py);
+            lastX = px;
         }
+        if (fill) { area.lineTo(lastX, bottom()); area.close(); }
         starts = java.util.Arrays.copyOf(dots, length);
     }
 
@@ -214,6 +237,11 @@ final class TrendChart extends View {
             c.drawLine(left(), py, right(), py, ink);
             label(c, scaleLabels[i], left()-6*d, py+4*d, Paint.Align.RIGHT, muted);
         }
+        if (shade != null) {
+            ink.setShader(shade);
+            c.drawPath(area, ink);
+            ink.setShader(null);
+        }
         ink.setStyle(Paint.Style.STROKE);
         ink.setStrokeWidth(2.4f*d); ink.setStrokeCap(Paint.Cap.ROUND); ink.setStrokeJoin(Paint.Join.ROUND);
         ink.setColor(plotColor);
@@ -229,6 +257,7 @@ final class TrendChart extends View {
             else label(c, focusLabel, right(), 14*d, Paint.Align.RIGHT, plotColor);
         }
         ink.setStyle(Paint.Style.FILL);
+        ink.setColor((plotColor & 0x00ffffff) | 0x28000000); c.drawCircle(px, py, 8*d, ink);
         ink.setColor(surface); c.drawCircle(px, py, 5*d, ink);
         ink.setColor(plotColor); c.drawCircle(px, py, 3.5f*d, ink);
     }
@@ -240,18 +269,27 @@ final class TrendChart extends View {
         String power = !timeline ? "" : s.plugged() ? "    充电" : "    放电";
         focusLabel = date(s.time, "M/d HH:mm") + power + "    " + metric.format(valueAt(i));
         setContentDescription(index < 0 ? description : description + "，选中 " + focusLabel);
+        if (selection != null) selection.accept(index < 0 ? -1 : s.time);
     }
 
     long zoomFocus() {
         return selected >= 0 ? points.get(selected).time : start + (end - start) / 2;
     }
 
-    // 只在同一份快照内复用选点。连续放大边缘的读数时，不能把下一次的中心移回图中央。
-    void restoreFocus(TrendChart previous) {
-        if (previous != null && previous.points == points && previous.selected >= 0
-                && java.util.Arrays.binarySearch(valid, 0, count, previous.selected) >= 0) {
-            updateFocus(previous.selected);
+    // 刷新或切换指标后下标可能变化。只恢复同一时刻唯一有效的值，缺读数时不借用附近样本。
+    void bindSelection(long time, java.util.function.LongConsumer listener) {
+        selection = listener;
+        if (time < 0) return;
+        int match = -1;
+        for (int j = 0; j < count; j++) {
+            long t = points.get(valid[j]).time;
+            if (ordered && t > time) break;
+            if (t != time) continue;
+            if (match >= 0) { match = -1; break; }
+            match = valid[j];
         }
+        if (match >= 0) updateFocus(match);
+        else selection.accept(-1);
     }
 
     // 正常记录按时间递增，只需比较触点左右的两个有效读数。用户回拨系统时间时保留写入顺序。

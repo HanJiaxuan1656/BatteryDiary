@@ -136,10 +136,7 @@ final class Journal extends SQLiteOpenHelper {
         write(stats, stamp, db -> {
             // 以实际写入结果分段，不能仅看服务上次读取到的状态。丢失插拔点时，即使
             // 间隔不足 15 分钟，也不能误把充电算成放电或把缺失的应用时段归给上一项。
-            Sample s = stats != null && stats.needsBoundary() && !reading.boundary
-                    ? new Sample(reading.time, reading.level, reading.source, reading.temperature,
-                            reading.millivolts, reading.microamps, reading.microampHours, true, reading.screen)
-                    : reading;
+            Sample s = stats != null && stats.needsBoundary() ? reading.asBoundary() : reading;
             RecordingQuality.Trace trace = stats == null ? null : stats.trace(stamp);
             db.execSQL("INSERT INTO reading (" + FIELDS + ",automatic,boot,marker,sleep_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", new Object[]{
                     s.time, s.level, s.source, s.temperature, s.millivolts, s.microamps,
@@ -218,21 +215,27 @@ final class Journal extends SQLiteOpenHelper {
         // 直接按时间索引各取一条。部分 SQLite 环境对双端范围的 MIN(time) 会返回空值，
         // 使跨越整个统计窗口的中断丢失右端点。外层仍按写入顺序，不能重排时钟回拨的记录。
         String sql = "SELECT " + FIELDS + (traces == null ? "" : ",automatic,boot,marker,sleep_ms")
-                + " FROM reading WHERE time BETWEEN "
+                + ",rowid FROM reading WHERE time BETWEEN "
                 + "COALESCE((SELECT time FROM reading WHERE time < ? ORDER BY time DESC LIMIT 1), ?) AND "
                 + "COALESCE((SELECT time FROM reading WHERE time > ? AND time <= ? ORDER BY time LIMIT 1), ?) ORDER BY rowid";
         return readRows(db, sql, new String[]{left, left, right, Long.toString(now), right}, Integer.MAX_VALUE, traces);
     }
     private List<Sample> readings(SQLiteDatabase db, long from, long to, int limit) {
-        return readRows(db, "SELECT " + FIELDS + " FROM reading WHERE time BETWEEN ? AND ? ORDER BY rowid",
+        return readRows(db, "SELECT " + FIELDS + ",rowid FROM reading WHERE time BETWEEN ? AND ? ORDER BY rowid",
                 new String[]{Long.toString(from), Long.toString(to)}, limit, null);
     }
     private List<Sample> readRows(SQLiteDatabase db, String sql, String[] bounds, int limit, List<RecordingQuality.Trace> traces) {
         List<Sample> rows = new ArrayList<>();
         try (Cursor c = db.rawQuery(sql, bounds)) {
             if (c.getCount() > limit) throw new SQLiteException("Too many readings for one archive");
+            int idColumn = c.getColumnCount() - 1;
+            long previous = 0;
             while (c.moveToNext()) {
-                rows.add(sample(c, 0));
+                // 回拨时钟后，时间筛选可能跳过中间的记录。只在查询快照中断开，原始数据保留。
+                long id = c.getLong(idColumn);
+                Sample s = sample(c, 0);
+                rows.add(!rows.isEmpty() && id != previous + 1 ? s.asBoundary() : s);
+                previous = id;
                 if (traces != null) traces.add(c.isNull(9) ? null : new RecordingQuality.Trace(c.getInt(9) != 0,
                         c.getInt(10), c.getInt(11), c.isNull(12) ? -1 : c.getLong(12)));
             }
@@ -360,10 +363,23 @@ final class Journal extends SQLiteOpenHelper {
         return query(db -> {
             List<Sample> rows = readings(db, Math.max(now - 30 * Analysis.DAY, since - Analysis.DAY - Analysis.MAX_GAP),
                     now, Integer.MAX_VALUE);
-            List<Sample> checked = SensorUnits.resolve(rows, design);
-            checked.removeIf(s -> s.time < since);
-            return checked;
+            return windowRows(SensorUnits.resolve(rows, design), since, now);
         }, callback);
+    }
+
+    // 单位判定使用的范围大于图表范围。二次裁剪也不能跨过中间被排除的读数连线。
+    private static List<Sample> windowRows(List<Sample> rows, long from, long to) {
+        List<Sample> visible = new ArrayList<>();
+        boolean skipped = false;
+        for (Sample s : rows) {
+            if (s.time < from || s.time > to) {
+                skipped = !visible.isEmpty();
+            } else {
+                visible.add(skipped ? s.asBoundary() : s);
+                skipped = false;
+            }
+        }
+        return visible;
     }
     // 日记与健康页都要遍历近一个月的数据。与数据库读取使用同一份时间和开录快照，
     // 在工作线程完成分段和计算；不把整月的曲线复制一份，也不为日记计算容量趋势。
@@ -425,8 +441,7 @@ final class Journal extends SQLiteOpenHelper {
             // reportReadings 还带有左边界前最近的读数。即使几天没开录也能显示时间，
             // 不把它插入最近 6 小时的曲线，也不额外扫描整月历史。
             lastSaved = rows.isEmpty() ? 0 : rows.get(rows.size() - 1).time;
-            recent = new ArrayList<>();
-            for (Sample s : rows) if (s.time >= day.to - window && s.time <= day.to) recent.add(s);
+            recent = windowRows(rows, day.to - window, day.to);
         }
     }
     // Home only needs stored recovery times, never app names or a new system query.
