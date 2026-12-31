@@ -23,11 +23,11 @@ final class QualityTimeline extends View {
     private Span selected;
     private float downY;
     private final ChartCursor cursor = new ChartCursor(this);
-    private int selectedRow = -1;
-    private float selectedX;
+    private final QualityPage.Position position;
 
-    QualityTimeline(Ui ui, RecordingQuality data, Consumer<String> selection) {
+    QualityTimeline(Ui ui, RecordingQuality data, QualityPage.Position position, Consumer<String> selection) {
         super(ui.context);
+        this.position = position;
         this.ui = ui;
         this.data = data;
         this.selection = selection;
@@ -36,6 +36,7 @@ final class QualityTimeline extends View {
         start = day.from;
         length = day.midnight(day.first.plusDays(1)) - start;
         for (int i=0; i<4; i++) labels[i] = Ui.date(start + length*i/4, "HH:mm");
+        if (position.time >= start && position.time < start + length) select(position.time, true);
         setClickable(true);
         setContentDescription("全天采样时间轴，按时间从上到下排列。延迟 " + data.report.delays
                 + " 次，中断 " + data.report.interruptions + " 次。下方列出异常时段。");
@@ -75,7 +76,8 @@ final class QualityTimeline extends View {
                         x(Math.min(end, span.end), origin), y+h, paint);
             }
             canvas.restore();
-            if (selectedRow == i) {
+            if (position.time >= origin && position.time < end) {
+                float selectedX = x(position.time, origin);
                 paint.setStrokeWidth(ui.dp(2));
                 paint.setColor(ui.ink);
                 canvas.drawLine(selectedX, y-h-ui.dp(4), selectedX, y+h+ui.dp(4), paint);
@@ -88,21 +90,25 @@ final class QualityTimeline extends View {
         cursor.track(event);
         if (action == MotionEvent.ACTION_DOWN) downY = event.getY();
         if (action == MotionEvent.ACTION_CANCEL) return true;
-        selectedRow = Math.max(0, Math.min(3, (int)(4 * downY / getHeight())));
-        selectedX = Math.max(left(), Math.min(left()+width(), event.getX()));
+        int selectedRow = Math.max(0, Math.min(3, (int)(4 * downY / getHeight())));
+        float selectedX = Math.max(left(), Math.min(left()+width(), event.getX()));
         long t = start + length * selectedRow / 4 + Math.min(length/4-1,
                 (long)((selectedX-left()) / width() * (length/4)));
+        select(t, action == MotionEvent.ACTION_DOWN);
+        invalidate();
+        if (action == MotionEvent.ACTION_UP) performClick();
+        return true;
+    }
+    private void select(long t, boolean force) {
+        position.time = t;
         Span next = null;
         for (Span s : data.spans) {
             if (s.start <= t && t < s.end) { next = s; break; }
         }
-        if (next != selected || action == MotionEvent.ACTION_DOWN) {
+        if (next != selected || force) {
             selected = next;
             selection.accept(next == null ? "尚未到达这个时段" : QualityPage.describe(next));
         }
-        invalidate();
-        if (action == MotionEvent.ACTION_UP) performClick();
-        return true;
     }
     @Override public boolean performClick() { super.performClick(); return true; }
 }

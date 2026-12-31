@@ -22,8 +22,29 @@ final class QualityPage {
         ui.action(v, ui.mint, 14, click);
         return v;
     }
-    TextView render(LinearLayout body, RecordingQuality data) {
+    // 使用绝对时刻而不是像素或列表下标，刷新后仍从最新快照解释所选时段。
+    static final class Position {
+        static final int PAGE_SIZE = 8;
+        long dayStart = -1, time = -1;
+        int limit = PAGE_SIZE;
+        void reset() { dayStart = time = -1; limit = PAGE_SIZE; }
+        void save(android.os.Bundle out) {
+            out.putLong("qualityStart", dayStart);
+            out.putLong("qualityTime", time);
+            out.putInt("qualityLimit", limit);
+        }
+        void restore(android.os.Bundle state) {
+            dayStart = state.getLong("qualityStart", -1);
+            time = state.getLong("qualityTime", -1);
+            limit = state.getInt("qualityLimit", PAGE_SIZE);
+        }
+    }
+    TextView render(LinearLayout body, RecordingQuality data, Position position) {
         UsageReport r = data.report;
+        if (position.dayStart != r.range.from) {
+            position.reset();
+            position.dayStart = r.range.from;
+        }
         LocalDate day = r.range.first, today = LocalDate.now();
         LinearLayout dates = ui.row();
         TextView prev = button("‹", () -> app.quality(day.minusDays(1)));
@@ -46,7 +67,7 @@ final class QualityPage {
                 + "时段覆盖率 " + coverage(r)), 6);
         TextView selected = ui.note("点按或拖动色条查看时段。" + (day.equals(today) ? "浅底为未来时间。" : ""));
         selected.setMinLines(2);
-        QualityTimeline timeline = new QualityTimeline(ui, data, selected::setText);
+        QualityTimeline timeline = new QualityTimeline(ui, data, position, selected::setText);
         card.addView(timeline, LinearLayout.LayoutParams.MATCH_PARENT, ui.dp(152));
         LinearLayout legend = ui.row();
         for (State state : State.values()) {
@@ -80,7 +101,7 @@ final class QualityPage {
         if (!data.incidents.isEmpty()) {
             LinearLayout list = ui.card(body, 12);
             ui.add(list, ui.text("延迟、中断与记录空白", 17, ui.ink, true), 0);
-            incidents(list, data, data.incidents.size());
+            incidents(list, data, data.incidents.size(), position.limit, position);
         }
         LinearLayout system = ui.card(body, 12);
         ui.add(system, ui.text("当前设备状态", 17, ui.ink, true), 0);
@@ -93,15 +114,16 @@ final class QualityPage {
         return status;
     }
 
-    private void incidents(LinearLayout box, RecordingQuality data, int end) {
-        int start = Math.max(0, end-8);
+    private void incidents(LinearLayout box, RecordingQuality data, int end, int count, Position position) {
+        int start = Math.max(0, end - count);
         for (int i = end-1; i >= start; i--) {
             ui.add(box, ui.note(describe(data.incidents.get(i))), 12);
         }
         if (start > 0) {
             TextView more = button("更早的时段", () -> {
                 box.removeViewAt(box.getChildCount()-1);
-                incidents(box, data, start);
+                position.limit += Position.PAGE_SIZE;
+                incidents(box, data, start, Position.PAGE_SIZE, position);
             });
             ui.add(box, more, 12);
         }

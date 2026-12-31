@@ -1,7 +1,6 @@
 package com.bjut.batterydiary;
 
 import android.app.AlertDialog;
-import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -13,7 +12,7 @@ import static com.bjut.batterydiary.Ui.*;
 final class ForecastView {
     private final Ui ui;
     private final Runnable review;
-    private final TextView status, estimate, link;
+    private final TextView status, estimate;
     private final LinearLayout hero;
     private final Analysis.Session latest;
     private final RuntimeForecast runtime;
@@ -30,18 +29,16 @@ final class ForecastView {
         this.running = running;
         runtime = new RuntimeForecast(latest, factor);
         estimate = ui.text("", 16, WHITE, true);
-        link = ui.text("预估依据  ›", 14, LIME, true);
         // 窄屏把较长的时间预估放在电量与表盘下方，保留整行空间。
         LinearLayout description = ui.compact ? hero : lead;
         ui.add(description, estimate, 2);
-        ui.add(description, link, 5);
         ui.heroAction(hero, this::details);
     }
 
     void display(Battery battery) {
         reading = battery;
         boolean explain = battery != null && (battery.value.plugged() || running);
-        link.setVisibility(explain ? View.VISIBLE : View.GONE);
+        estimate.setContentDescription(null);
         hero.setClickable(explain);
         hero.setFocusable(explain);
         if (battery == null) {
@@ -53,18 +50,23 @@ final class ForecastView {
         if (s.plugged()) {
             charge = battery.chargingForecast(ui.context, latest);
             update(status, battery.state());
-            update(estimate, battery.chargingHint(charge));
+            explain(battery.chargingHint(charge));
             return;
         }
         Evidence primary = runtime.primary(s);
         if (primary == null) {
             update(status, battery.state());
-            update(estimate, running ? "正在收集续航数据" : "连续记录未开启");
+            if (running) explain("正在收集续航数据"); else update(estimate, "连续记录未开启");
         } else {
             String mode = primary == runtime.mixed && primary.mostlyIdle() ? "近期多为息屏" : scenario(primary);
             update(status, battery.state() + " · " + mode);
-            update(estimate, ui.context.getString(R.string.remaining_time, duration(primary.remaining(s.level))));
+            explain(ui.context.getString(R.string.remaining_time, duration(primary.remaining(s.level))));
         }
+    }
+
+    private void explain(String text) {
+        update(estimate, text + "  ›");
+        estimate.setContentDescription(text + "，查看预估依据");
     }
 
     private String scenario(Evidence item) {

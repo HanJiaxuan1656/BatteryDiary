@@ -62,7 +62,7 @@ final class Ui {
         GradientDrawable d = new GradientDrawable();
         d.setColor(color);
         d.setCornerRadius(dp(radius));
-        if (color == surface) d.setStroke(Math.max(1, dp(.65f)), line);
+        if (color == surface) d.setStroke(Math.max(1, dp(.5f)), line);
         return d;
     }
     void empty(LinearLayout box, String title, String hint) {
@@ -119,6 +119,14 @@ final class Ui {
         TextView t = text(label, 13, muted, false);
         t.setLineSpacing(dp(3), 1);
         return t;
+    }
+    TextView dotLabel(String label, int color, int size) {
+        TextView text = text(label, size, color, true);
+        GradientDrawable dot = shape(color, 4);
+        dot.setSize(dp(7), dp(7));
+        text.setCompoundDrawablesRelativeWithIntrinsicBounds(dot, null, null, null);
+        text.setCompoundDrawablePadding(dp(7));
+        return text;
     }
     TextView heading(String label, int symbol) {
         TextView heading = text(label, 17, ink, true);
@@ -235,7 +243,7 @@ final class Ui {
         TextView value = number(dark ? 19 : 21, valueColor);
         value.setGravity(Gravity.CENTER);
         box.addView(value, MATCH_PARENT, dp(32));
-        TextView label = text(caption, 12, labelColor, false);
+        TextView label = text(caption, 13, labelColor, false);
         label.setGravity(Gravity.CENTER);
         box.addView(label);
         weight(row, box);
@@ -268,12 +276,20 @@ final class Ui {
             final int index = i;
             boolean selected = selection == i;
             int foreground = secondary ? green : onGreen;
-            int background = secondary ? mint : green;
-            TextView item = text(names[i], 14, selected ? foreground : muted, selected);
+            TextView item = text(names[i], secondary && !compact ? 16 : 14, selected ? foreground : muted, selected);
             item.setGravity(Gravity.CENTER);
-            item.setMinHeight(dp(40));
+            item.setMinHeight(dp(secondary ? 48 : 40));
             item.setSelected(selected);
-            action(item, selected ? background : 0, 12, () -> { if (!selected) onSelect.accept(index); });
+            if (secondary) {
+                // 二级指标用下划线，避免与上方的时间范围混淆。保留整列的点击范围。
+                GradientDrawable underline = shape(selected ? green : 0, 2);
+                underline.setSize(dp(30), dp(3));
+                item.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, null, underline);
+                item.setCompoundDrawablePadding(dp(9));
+                item.setPadding(0, dp(10), 0, 0);
+                if (selected) item.setTypeface(Typeface.DEFAULT_BOLD);
+            }
+            action(item, selected && !secondary ? green : 0, 12, () -> { if (!selected) onSelect.accept(index); });
             weight(group, item);
         }
         return group;

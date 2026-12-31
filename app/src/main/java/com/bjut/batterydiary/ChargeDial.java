@@ -37,11 +37,11 @@ final class ChargeDial extends View {
         boolean low = level >= 0 && level <= 20;
         int bright = low ? 0xffffca82 : Ui.LIME;
         ink.setStyle(Paint.Style.FILL);
-        ink.setColor(0x4411253b);
+        ink.setColor(0x180d2034);
         c.drawCircle(68, 68, 65, ink);
         ink.setStrokeCap(Paint.Cap.ROUND);
         ink.setStyle(Paint.Style.STROKE);
-        ink.setStrokeWidth(9);
+        ink.setStrokeWidth(10);
         ink.setColor(0x30dff5ff);
         c.drawArc(circle, 125, 290, false, ink);
         if (level > 0) {
@@ -61,10 +61,10 @@ final class ChargeDial extends View {
         ink.setStrokeWidth(1.5f);
         c.save();
         c.rotate(-145, 68, 68);
-        for (int i=0; i<=50; i++) {
-            ink.setColor(level > 0 && i*2 <= level ? bright : 0x55ffffff);
-            c.drawLine(68, 22, 68, i%5 == 0 ? 28 : 24, ink);
-            c.rotate(5.8f, 68, 68);
+        for (int i=0; i<=20; i++) {
+            ink.setColor(level > 0 && i*5 <= level ? bright : 0x55ffffff);
+            c.drawLine(68, 22, 68, i%5 == 0 ? 27 : 24, ink);
+            c.rotate(14.5f, 68, 68);
         }
         c.restore();
         if (level < 0) return;
@@ -80,7 +80,7 @@ final class ChargeDial extends View {
             if (level > 0) c.drawRoundRect(51, 60, 51+31*level/100f, 76, 3, 3, ink);
         }
         ink.setTextAlign(Paint.Align.CENTER);
-        ink.setTextSize(10);
+        ink.setTextSize(11);
         ink.setColor(0xd0ffffff);
         c.drawText("0", 47, 119, ink);
         c.drawText("100", 82, 119, ink);

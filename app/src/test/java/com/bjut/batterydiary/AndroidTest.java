@@ -155,8 +155,163 @@ public class AndroidTest {
     }
     private TrendChart trend() {
         ViewGroup box = (ViewGroup)find(content(),"净功率",true).getParent().getParent();
-        return (TrendChart)box.getChildAt(1);
+        for (int i = 0; i < box.getChildCount(); i++) {
+            if (box.getChildAt(i) instanceof TrendChart) return (TrendChart) box.getChildAt(i);
+        }
+        throw new AssertionError("Missing trend chart");
     }
+    @Test public void samePlugStickyServiceRestart() throws Exception {
+        RecorderService.prefs(app).edit().putBoolean(RecorderService.ALERT_KEY,true).commit();
+        NotificationManager nm = app.getSystemService(NotificationManager.class);
+        shadowOf(nm).setNotificationsEnabled(true);
+        app.sendStickyBroadcast(reading(82,1));
+        RecorderService s1 = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            s1.onStartCommand(new Intent(),0,1);
+            read();
+            assertNotNull(shadowOf(nm).getNotification(2));
+            nm.cancel(2);  // dismiss the first notification, don't unplug
+            assertNull(shadowOf(nm).getNotification(2));
+        } finally { s1.onDestroy(); }
+        assertTrue(RecorderService.needsResume(app));
+        RecorderService s2 = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            assertEquals(android.app.Service.START_STICKY, s2.onStartCommand(null,0,2));
+            read();
+            assertNull(shadowOf(nm).getNotification(2));
+            app.sendStickyBroadcast(reading(81,0));
+            app.sendStickyBroadcast(reading(83,1));
+            shadowOf(Looper.getMainLooper()).idle();
+            assertNotNull(shadowOf(nm).getNotification(2));
+        } finally { s2.onDestroy(); }
+    }
+
+    @Test public void rebootAndManualStopDoNotCarryOverAnOldReminder() throws Exception {
+        RecorderService.prefs(app).edit().putBoolean(RecorderService.ALERT_KEY, true).commit();
+        NotificationManager nm = app.getSystemService(NotificationManager.class);
+        shadowOf(nm).setNotificationsEnabled(true);
+        app.sendStickyBroadcast(reading(86, 1));
+        for (int boot : new int[]{5, 6, 6}) {
+            Settings.Global.putInt(app.getContentResolver(), Settings.Global.BOOT_COUNT, boot);
+            RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+            try {
+                service.onStartCommand(new Intent(), 0, 1);
+                read();
+                assertNotNull(shadowOf(nm).getNotification(2));
+                nm.cancel(2);
+                if (boot == 6) RecorderService.stopRecording(app);
+            } finally { service.onDestroy(); }
+        }
+    }
+
+    @Test public void wallClockForwardDoesNotDeleteHistoryAndNormalExpiryResumes() {
+        long now = System.currentTimeMillis(), elapsed = Analysis.DAY;
+        SQLiteDatabase db = journal.getWritableDatabase();
+        db.execSQL("INSERT INTO reading (time,level) VALUES (?,80),(?,79)", new Object[]{now-min,now});
+        db.execSQL("INSERT INTO foreground (begin_ms,end_ms,pkg) VALUES (?,?,?)",new Object[]{now-min,now,"example.test"});
+        db.execSQL("INSERT INTO sampling_event VALUES(?, 'keep')", new Object[]{now});
+        db.execSQL("INSERT INTO legacy_gap VALUES(1,?)",new Object[]{now});
+        journal.pruneIfDue(db,now,elapsed,42);
+        journal.pruneIfDue(db,now+Analysis.DAY,elapsed+Analysis.DAY,42);
+        journal.pruneIfDue(db,now+32*Analysis.DAY,elapsed+Analysis.DAY+min,42);
+        journal.pruneIfDue(db,now+Analysis.DAY+2*min,elapsed+Analysis.DAY+2*min,42);
+        for (String table : new String[]{"reading","foreground","legacy_gap","sampling_event"}) {
+            assertEquals(table,table.equals("reading") ? 2 : 1,android.database.DatabaseUtils.queryNumEntries(db,table));
+        }
+        // 临时回拨后再校回正确日期，旧数据仍应按真实经过的时间过期。
+        journal.pruneIfDue(db, now - 365 * Analysis.DAY, elapsed + 2 * Analysis.DAY, 42);
+        journal.pruneIfDue(db, now + 32 * Analysis.DAY, elapsed + 32 * Analysis.DAY, 42);
+        for (String table : new String[]{"reading","foreground","legacy_gap","sampling_event"}) {
+            assertEquals(table,0,android.database.DatabaseUtils.queryNumEntries(db,table));
+        }
+    }
+
+    @Test public void rebootWithFutureClockWaitsForCorrectionBeforePruning() {
+        long now = System.currentTimeMillis();
+        SQLiteDatabase db = journal.getWritableDatabase();
+        db.execSQL("INSERT INTO reading (time,level) VALUES (?,80)", new Object[]{now});
+        journal.pruneIfDue(db, now, min, 71);
+        journal.pruneIfDue(db, now + 40 * Analysis.DAY, min, 72);
+        journal.pruneIfDue(db, now + 40 * Analysis.DAY + Analysis.HOUR, min + Analysis.HOUR, 72);
+        assertEquals(1, android.database.DatabaseUtils.queryNumEntries(db, "reading"));
+        journal.pruneIfDue(db, now + 2 * Analysis.HOUR, min + 2 * Analysis.HOUR, 72);
+        journal.pruneIfDue(db, now + 42 * Analysis.DAY, min + 2 * Analysis.DAY, 72);
+        assertEquals(1, android.database.DatabaseUtils.queryNumEntries(db, "reading"));
+        journal.pruneIfDue(db, now + 31 * Analysis.DAY, min + 31 * Analysis.DAY, 72);
+        assertEquals(0, android.database.DatabaseUtils.queryNumEntries(db, "reading"));
+    }
+
+    @Test public void oldQualityPageReload() throws Exception {
+        LocalDate previous=LocalDate.now().minusDays(1);
+        long origin=previous.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()+6*Analysis.HOUR;
+        for (int i=0;i<12;i++) journal.add(videoSample(origin+i*4*min,92-i,i==0));
+        read();
+        screen=Robolectric.buildActivity(MainActivity.class).setup();
+        screen.get().quality(previous); shows("更早的时段");
+        String first=Ui.date(origin, "HH:mm:ss") + " – " + Ui.date(origin+4*min, "HH:mm:ss");
+        assertNull(find(content(),first));
+        click("更早的时段"); shows(first); assertNull(find(content(),"更早的时段"));
+        ViewGroup card = (ViewGroup)find(content(),"有采样延迟").getParent();
+        settleLayout();
+        QualityTimeline timeline=(QualityTimeline)card.getChildAt(2);
+        MotionEvent event=MotionEvent.obtain(0,0,MotionEvent.ACTION_DOWN,timeline.getWidth()*.32f,timeline.getHeight()*.38f,0);
+        try { assertTrue(timeline.onTouchEvent(event)); } finally { event.recycle(); }
+        assertNull(find(content(),"点按或拖动色条"));
+        String selected = ((TextView) card.getChildAt(4)).getText().toString();
+        journal.add(videoSample(System.currentTimeMillis(),74,true));
+        read(); settleLayout(); shows(first); shows(selected);
+        assertNull(find(content(),"更早的时段"));
+        screen.recreate(); shows(first); shows(selected);
+        click("›"); shows("点按或拖动色条");
+        assertNull(find(content(), first));
+    }
+
+    @Test public void blockedNotificationPreferenceCanStillBeDisabled() throws Exception {
+        shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS);
+        RecorderService.prefs(app).edit().putBoolean(RecorderService.ALERT_KEY,true).commit();
+        NotificationManager nm = app.getSystemService(NotificationManager.class);
+        shadowOf(nm).setNotificationsEnabled(false);
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        shows("通知已关闭");
+        assertTrue(toggle("充到 80% 提醒").isChecked());
+        draw("alert-blocked");
+        click("充到 80% 提醒");
+        assertFalse(RecorderService.prefs(app).getBoolean(RecorderService.ALERT_KEY,true));
+        assertNull(shadowOf(screen.get()).getNextStartedActivity());
+        screen.pause().stop(); shadowOf(nm).setNotificationsEnabled(true);
+        screen.restart().start().resume().visible();
+        assertFalse(toggle("充到 80% 提醒").isChecked());
+        screen.get().navigate(4);
+        assertFalse(toggle("充到 80% 提醒").isChecked());
+    }
+
+    @Test public void cancelledChartGestureRestoresCommittedSelection() throws Exception {
+        long t = System.currentTimeMillis();
+        for (int i = 0; i < 30; i++) journal.add(videoSample(t - (30-i)*min, 96-i, i == 0));
+        read();
+        screen = Robolectric.buildActivity(MainActivity.class).setup();
+        click("趋势"); shows("有效采样"); settleLayout();
+        TrendChart chart = trend();
+        TextView readout = (TextView) find(content(), "67%", true);
+        touchChart(chart, MotionEvent.ACTION_DOWN, chart.getWidth());
+        touchChart(chart, MotionEvent.ACTION_UP, chart.getWidth());
+        long old = screen.get().trendSelection;
+        assertTrue(old > 0);
+        String committed = chart.getContentDescription().toString();
+        assertTrue(committed.endsWith("67%"));
+        // 第二次手势改为纵向滚动，父容器会取消图表触摸。
+        touchChart(chart, MotionEvent.ACTION_DOWN, 0);
+        assertTrue(chart.getContentDescription().toString().endsWith("96%"));
+        assertEquals("96%", readout.getText().toString());
+        assertEquals(old, screen.get().trendSelection);
+        touchChart(chart, MotionEvent.ACTION_CANCEL, 0);
+        assertEquals(committed, chart.getContentDescription().toString());
+        assertEquals("67%", readout.getText().toString());
+        assertEquals(old,screen.get().trendSelection);
+        assertEquals(old,chart.zoomFocus());
+        click("温度"); assertEquals(old,trend().zoomFocus());
+    }
+
     @Test public void zoomTracksSelectionMovesAndResetsAcrossMetricsAndRecreation() throws Exception {
         long end = System.currentTimeMillis() - min;
         for (int i=0;i<=240;i++) {
@@ -168,15 +323,18 @@ public class AndroidTest {
         screen = Robolectric.buildActivity(MainActivity.class).setup();
         click("趋势"); shows("有效采样"); settleLayout();
         assertEquals(241,trend().count);
-        assertFalse(find(content(),"还原",true).isEnabled());
+        assertNull(find(content(),"还原",true));
+        assertNull(find(content(),"缩小",true));
         touchChart(trend(),MotionEvent.ACTION_DOWN,0);
-        assertTrue(trend().getContentDescription().toString().contains("充电    40%"));
+        touchChart(trend(),MotionEvent.ACTION_UP,0);
+        assertTrue(trend().getContentDescription().toString().contains("接电    40%"));
+        assertNotNull(find(content(), "40%", true));
         click("放大"); settleLayout();
         assertTrue(trend().count > 100 && trend().count < 140);
         assertEquals(40,trend().min,0);
         assertFalse(find(content(),"‹",true).isEnabled());
         click("放大");
-        assertTrue(trend().getContentDescription().toString().contains("充电    40%"));
+        assertTrue(trend().getContentDescription().toString().contains("接电    40%"));
         assertEquals(40,trend().min,0);
         click("缩小");
         click("›"); click("放大"); settleLayout();
@@ -186,6 +344,7 @@ public class AndroidTest {
         draw("trend-zoom");
         click("温度"); assertEquals(count,trend().count);
         click("净功率"); assertEquals(4,trend().min,0);
+        assertNotNull(find(content(), "4.00W", true));
         screen.recreate(); shows("有效采样"); settleLayout();
         assertEquals(from,screen.get().trendFrom);
         assertEquals(to,screen.get().trendTo);
@@ -214,6 +373,7 @@ public class AndroidTest {
         click("温度");
         assertEquals(start,trend().zoomFocus());
         assertTrue(trend().getContentDescription().toString().endsWith("29.0°C"));
+        assertNotNull(find(content(), "29.0°C", true));
         journal.add(videoSample(start+31*min,59,false));
         await(() -> find(content(),"有效采样") != null && trend().count == 32);
         assertEquals(start,trend().zoomFocus());
@@ -254,6 +414,24 @@ public class AndroidTest {
         TrendChart single = new TrendChart(app,rows,TrendChart.Metric.LEVEL,gap.move(-1));
         assertEquals(1,single.count); assertEquals(70,single.min,0);
     }
+    @Test public void levelCurveMarksOnlyObservedPowerStates() {
+        List<Sample> rows = java.util.Arrays.asList(
+                new Sample(0, 75, 1, 300, 4000, 0, 0, true),
+                new Sample(10*min, 75, 1, 300, 4000, 0, 0, false),
+                videoSample(20*min, 75, false), videoSample(30*min, 75, false));
+        TrendChart plot = new TrendChart(app, rows, TrendChart.Metric.LEVEL, new TrendWindow(rows, 0, 30*min, 0, 0));
+        plot.layout(0, 0, 900, 600);
+        Bitmap image = Bitmap.createBitmap(900, 600, Bitmap.Config.ARGB_8888);
+        plot.draw(new Canvas(image));
+        Ui ui = new Ui(app);
+        int left = ui.dp(38), width = 900 - ui.dp(8) - left;
+        int y = ui.dp(32) + (600 - ui.dp(32 + 27)) / 4;
+        assertEquals(ui.green, image.getPixel(left + width / 6, y));
+        assertEquals(0, image.getPixel(left + width / 2, y));
+        assertEquals(ui.blue, image.getPixel(left + width * 5 / 6, y));
+        image.recycle();
+    }
+
     @Test public void chartDoesNotShadeInterruptionsOrRecorderBoundaries() {
         List<Sample> rows = java.util.Arrays.asList(
                 videoSample(0,82,true), videoSample(10*min,80,false),
@@ -513,7 +691,7 @@ public class AndroidTest {
         shows("系统预计 23 分钟后充满");
         draw("charging-estimate");
         shadowOf(bm).setChargeTimeRemaining(45*min);
-        click("预估依据  ›");
+        click("系统预计 23 分钟后充满  ›");
         AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
         assertNotNull(find(details.getWindow().getDecorView(),"来自 Android 系统"));
         assertNotNull(find(details.getWindow().getDecorView(),"23 分钟"));
@@ -538,7 +716,7 @@ public class AndroidTest {
             screen = Robolectric.buildActivity(MainActivity.class).setup();
             shows("持续亮屏"); shows("约可用 6 小时 10 分");
             draw("forecast");
-            click("预估依据  ›");
+            click("约可用 6 小时 10 分  ›");
             AlertDialog details = ShadowAlertDialog.getLatestAlertDialog();
             View v = details.getWindow().getDecorView();
             assertNotNull(find(v,"持续亮屏 · 当前"));
@@ -551,7 +729,7 @@ public class AndroidTest {
             app.sendStickyBroadcast(reading(74,1).putExtra(EXTRA_STATUS,BATTERY_STATUS_NOT_CHARGING));
             shows("暂停充电");
             assertNull(find(content(),"约可用"));
-            click("预估依据  ›");
+            click("交流电源  ›");
             details = ShadowAlertDialog.getLatestAlertDialog();
             assertNotNull(find(details.getWindow().getDecorView(),"不估算充满时间"));
             details.dismiss();
@@ -1890,6 +2068,42 @@ public class AndroidTest {
         }
         shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(250));
     }
+    @Test @Config(qualifiers = "zh-rCN-w360dp-h740dp-xhdpi")
+    public void narrowRecordingControlsStackInsteadOfSplittingTheReminder() throws Exception {
+        RecorderService.prefs(app).edit().putInt(RecorderService.TARGET_KEY, 100).commit();
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(), 0, 1);
+            screen = Robolectric.buildActivity(MainActivity.class).setup();
+            assertTrue(toggle("连续记录").isChecked());
+            assertFalse(toggle("充到 100% 提醒").isChecked());
+            assertEquals(1, ((TextView)find(content(), "充到 100% 提醒", true)).getLineCount());
+            draw("compact-recording");
+        } finally { service.onDestroy(); }
+    }
+
+    @Test public void pairedControlsKeepLongestReminderAndIndependentTouchTargets() throws Exception {
+        shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS);
+        shadowOf(app.getSystemService(NotificationManager.class)).setNotificationsEnabled(true);
+        RecorderService.prefs(app).edit().putInt(RecorderService.TARGET_KEY, 100).commit();
+        RecorderService service = Robolectric.buildService(RecorderService.class).create().get();
+        try {
+            service.onStartCommand(new Intent(), 0, 1);
+            read();
+            screen = Robolectric.buildActivity(MainActivity.class).setup();
+            Switch reminder = toggle("100% 提醒");
+            assertEquals(1, ((TextView)find(content(), "100% 提醒", true)).getLineCount());
+            assertTrue(toggle("连续记录").isChecked());
+            gesture(reminder, true, false);
+            assertTrue(toggle("100% 提醒").isChecked());
+            assertTrue(RecorderService.running());
+            draw("dashboard");
+            gesture(toggle("连续记录"), false, false);
+            assertFalse(RecorderService.running());
+            assertTrue(toggle("充到 100% 提醒").isChecked());
+        } finally { service.onDestroy(); }
+    }
+
     @Test public void tapAndDragEachRequestRecordingOnceAndCancelDoesNothing() throws Exception {
         shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS);
         screen = Robolectric.buildActivity(MainActivity.class).setup();
@@ -1946,6 +2160,9 @@ public class AndroidTest {
         TextView temperature = (TextView) find(content(), "31.2°C", true);
         assertNotNull(temperature);
         assertTrue(temperature.getMaxLines() != 1);
+        click("趋势"); shows("有效采样"); click("净功率"); draw("large-power");
+        assertEquals(1, ((TextView)find(content(), "1.95W", true)).getLineCount());
+        assertEquals(1, ((TextView)find(content(), "·  未接电")).getLineCount());
         click("分析"); shows("累计掉电"); draw("large-report");
         click("‹"); shows("每日电池报告");
         click("按周"); shows("每周用电报告");
@@ -1996,7 +2213,7 @@ public class AndroidTest {
         }
         assertEquals(15,read().size());
         screen = Robolectric.buildActivity(MainActivity.class).setup();
-        click("健康"); shows("已记录 4 段充电"); shows("容量样本 0 / 3");
+        click("健康"); shows("已记录 4 段充电"); shows("容量样本 0 / 3 段达标，还差 3 段");
         shows("电量增加不足 20 个百分点"); shows("缺少首尾电荷读数"); shows("不足 5 分钟");
         assertNull(find(content(),"20% → 45%"));
         draw("health-charges");
@@ -2067,8 +2284,12 @@ public class AndroidTest {
         screen = Robolectric.buildActivity(MainActivity.class).setup();
         click("健康"); shows("满充容量趋势");
         draw("capacity-history");
-        RecorderService.prefs(app).edit().putInt(RecorderService.DESIGN_KEY, 5000).commit();
-        screen.get().reload(true);
+        click("填写设计容量  ›");
+        AlertDialog design = ShadowAlertDialog.getLatestAlertDialog();
+        ViewGroup custom = design.findViewById(android.R.id.custom);
+        ((android.widget.EditText)((ViewGroup)custom.getChildAt(0)).getChildAt(0)).setText("5000");
+        design.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        assertEquals(5000, screen.get().design());
         shows("健康度趋势"); draw("health-history");
         click("估算依据 · 样本较稳定  ›");
         AlertDialog evidence = ShadowAlertDialog.getLatestAlertDialog();
@@ -2742,6 +2963,12 @@ public class AndroidTest {
         click("‹"); shows("王者荣耀"); shows("微信");
         shows("前台期间掉电排行"); shows("约 22.0%"); shows("占总掉电 81.5%");
         shows("记录覆盖率 " + Ui.coverage(r)); draw("usage");
+        assertTrue(find(content(), "采样详情").performClick());
+        AlertDialog sampling = ShadowAlertDialog.getLatestAlertDialog();
+        String summary = shadowOf(sampling).getMessage().toString();
+        assertTrue(summary.contains("开录覆盖率 100.0%"));
+        assertTrue(summary.contains("最近采样"));
+        sampling.dismiss();
         click("王者荣耀");
         AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
         assertTrue(dialog.isShowing());

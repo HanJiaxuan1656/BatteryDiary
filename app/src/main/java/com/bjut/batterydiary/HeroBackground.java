@@ -12,11 +12,11 @@ final class HeroBackground extends GradientDrawable {
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     HeroBackground(Ui ui) {
-        super(Orientation.BL_TR, new int[]{0xff10263e, 0xff10394b, 0xff08645f});
+        super(Orientation.BL_TR, new int[]{0xff0c253c, 0xff103e4f, 0xff077165});
         setCornerRadius(ui.dp(26));
         stroke.setStyle(Paint.Style.STROKE);
         stroke.setStrokeWidth(Math.max(1, ui.dp(.7f)));
-        stroke.setColor(0x196be8c6);
+        stroke.setColor(0x166be8c6);
     }
 
     @Override protected void onBoundsChange(Rect bounds) {
@@ -26,8 +26,8 @@ final class HeroBackground extends GradientDrawable {
         clip.addRoundRect(bounds.left, bounds.top, bounds.right, bounds.bottom,
                 getCornerRadius(), getCornerRadius(), Path.Direction.CW);
         contours.rewind();
-        for (int i = 0; i < 13; i++) {
-            float t = i / 12f;
+        for (int i = 0; i < 9; i++) {
+            float t = i / 8f;
             contours.moveTo(w * (.48f + .3f*t), -h * .1f);
             contours.cubicTo(w * (.73f + .22f*t), h * .22f, w * (.35f + .37f*t),
                     h * (.55f + .23f*t), w * 1.07f, h * (.59f + .4f*t));

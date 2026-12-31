@@ -174,7 +174,7 @@ final class UsagePage {
         LinearLayout card = ui.card(body, 4);
         card.setBackground(ui.hero());
         LinearLayout title = ui.row();
-        ui.weight(title, ui.text("解锁亮屏时间", 14, LIME, true));
+        ui.weight(title, ui.dotLabel("解锁亮屏时间", LIME, 14));
         if (ranking != null) {
             TextView jump = ui.text("应用排行  ↓", 14, LIME, true);
             jump.setGravity(Gravity.CENTER_VERTICAL);
@@ -194,6 +194,18 @@ final class UsagePage {
         ui.add(card, row, 10);
         LinearLayout summary = ui.card(body, 12);
         ui.pad(summary, 16, 8);
+        // 采样正常时只保留一行入口；中断、延迟、停录和补录仍在摘要旁直接解释。
+        if (report.range.daily && report.recordingTime() > 0 && report.delays == 0 && report.interruptions == 0
+                && report.boundaryCount == 0 && t.recovered == 0 && !ui.compact) {
+            LinearLayout links = ui.row();
+            TextView details = button("时段记录覆盖率 " + coverage(report) + "  ·  采样详情  ›", 13, () -> samplingDetails(report));
+            details.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            ui.weight(links, details);
+            links.addView(button("记录质量  ›", 14, () -> app.quality(report.range.first)));
+            ui.add(summary, links, 0);
+            if (t.charging > 0) ui.add(summary, ui.note("接电亮屏 " + time(t.charging) + "，只计时长。"), 4);
+            return;
+        }
         if (report.recordingTime() > 0) {
             String separator = ui.compact ? "\n" : "  ·  ";
             ui.add(summary, ui.text("开录覆盖率 " + recordingCoverage(report) + separator + "有效记录 " + time(t.covered), 14, ui.ink, true), 6);
@@ -237,7 +249,9 @@ final class UsagePage {
         Sample a = report.longestFrom, b = report.longestTo;
         String screen = a.screen == Sample.OFF ? "息屏" : a.screen == Sample.LOCKED ? "锁屏亮屏" : "解锁亮屏";
         String pattern = "M/d HH:mm:ss";
-        String message = "开录时长 " + time(report.recordingTime()) + "  ·  有效记录 " + time(report.total.covered)
+        String message = "开录覆盖率 " + recordingCoverage(report) + "  ·  时段记录覆盖率 " + coverage(report)
+                + "\n开录时长 " + time(report.recordingTime()) + "  ·  有效记录 " + time(report.total.covered)
+                + (report.lastSample > 0 ? "\n最近采样 " + date(report.lastSample, pattern) : "")
                 + "\n开录覆盖率只计算每次开录首尾采样之间的时间，不含停录或重启之间的空白。时段记录覆盖率按所选时段已过去的时间计算。"
                 + "\n\n正常（不足 3 分钟）\n" + time(report.total.covered - report.delayedTime)
                 + "\n\n延迟（3–15 分钟）\n" + report.delays + " 次，共 " + time(report.delayedTime)
@@ -267,7 +281,7 @@ final class UsagePage {
         Totals t = report.total;
         LinearLayout box = ui.card(body, 12);
         LinearLayout title = ui.row();
-        ui.weight(title, ui.text("每日电池报告", 17, ui.ink, true));
+        ui.weight(title, ui.heading("每日电池报告", R.drawable.ic_journal));
         String stamp = report.range.first.equals(LocalDate.now()) ? "截至 " + date(report.range.to, "HH:mm")
                 : SHORT.format(report.range.first);
         title.addView(ui.text(stamp, 13, ui.muted, false));
@@ -300,8 +314,9 @@ final class UsagePage {
     void render(LinearLayout body, UsageReport report, DailyReport daily, WeeklyReport weekly, boolean unavailable) {
         dates(body, report.range);
         Totals t = report.total;
-        TextView ranking = report.apps.isEmpty() ? null : ui.text("", 18, ui.ink, true);
+        TextView ranking = report.apps.isEmpty() ? null : ui.heading("", R.drawable.ic_usage);
         hero(body, report, ranking);
+        if (ranking != null && report.range.daily) showRanking(body, ranking, report);
         if (daily != null) {
             if (t.covered > 0) dailyCard(body, report, daily);
             ReportCards cards = new ReportCards(ui);
@@ -328,10 +343,7 @@ final class UsagePage {
             } else if (unavailable) ui.add(box, ui.note("系统暂时未提供应用切换记录，无法识别的时间不分给任何应用。"), 6);
         }
         if (ranking != null) {
-            ui.add(body, ranking, 20);
-            LinearLayout section = ui.column();
-            ui.add(body, section, 10);
-            ranking(section, ranking, report);
+            if (!report.range.daily) showRanking(body, ranking, report);
         } else if (allowed && t.unlocked > 0) {
             ui.add(body, ui.note("尚未识别到前台应用。请确认已授权并在开启记录后切换应用。"), 16);
         }
@@ -360,22 +372,29 @@ final class UsagePage {
         }
         ui.add(body, button("如何判断电池日记自身耗电？", 14, this::validation), 6);
     }
+    private void showRanking(LinearLayout body, TextView title, UsageReport report) {
+        ui.add(body, title, 18);
+        LinearLayout section = ui.card(body, 10);
+        ui.pad(section, 16, 6);
+        ranking(section, title, report);
+    }
     private void ranking(LinearLayout section, TextView title, UsageReport report) {
         section.removeAllViews();
         title.setText(order == Ranking.TIME || report.total.covered == 0 ? "前台应用时长"
                 : order == Ranking.RATE ? "前台期间掉电速度" : "前台期间掉电排行");
-        ui.add(section, ui.segment(new String[]{"掉电量", "使用时长", "掉电速度"}, order.ordinal(), i -> {
+        ui.add(section, ui.metricSelector(new String[]{"掉电量", "使用时长", "掉电速度"}, order.ordinal(), i -> {
             order = Ranking.values()[i];
             limit = 12;
             ranking(section, title, report);
         }), 0);
+        ui.divider(section);
         String hint = order == Ranking.RATE ? "按未接电时的整机掉电计算，前台有效采样不足 "
                 + Totals.MIN_LIT_MINUTES + " 分钟显示“—”。" : order == Ranking.TIME
                 ? "前台时长包含接电使用和系统补录，这两部分不估算掉电。"
                 : "按前台时长分摊整机掉电，包含屏幕和后台消耗，不代表应用独立耗电。";
         ui.add(section, ui.note(report.total.covered == 0 ? "只有系统补录时长，不估算掉电。" : hint), 8);
-        LinearLayout box = ui.card(section, 10);
-        ui.pad(box, 16, 4);
+        LinearLayout box = ui.column();
+        ui.add(section, box, 4);
         appendApps(box, report, report.ranked(order), 0);
     }
     // 排行已经按所选时段完整算好，翻页只追加新行，避免重新查询应用事件和重建旧图标。

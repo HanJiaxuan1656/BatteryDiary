@@ -1,8 +1,8 @@
 <resources>
     <style name="PlatformTheme" parent="android:style/Theme.Material.NoActionBar"/>
     <bool name="light_bars">false</bool>
-    <color name="paper">#09131F</color>
-    <color name="surface">#142436</color>
+    <color name="paper">#0A1420</color>
+    <color name="surface">#142334</color>
     <color name="ink">#EDF6FF</color>
     <color name="muted">#B1C3D4</color>
     <color name="green">#68EAC7</color>
@@ -11,7 +11,7 @@
     <color name="line">#2A3D50</color>
     <color name="danger">#FF9989</color>
     <color name="segment">#203448</color>
-    <color name="blue">#9DBFFF</color>
+    <color name="blue">#90B5FF</color>
     <color name="blue_tint">#253957</color>
     <color name="delayed">#F3C356</color>
     <color name="unmeasured">#60778B</color>

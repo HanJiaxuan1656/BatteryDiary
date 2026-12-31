@@ -112,11 +112,18 @@ final class SamplingStats {
         return event;
     }
 
+    private long automaticAge(long now) {
+        return Math.max(0, now - (lastAutoSaved == null ? first.elapsed : lastAutoSaved.elapsed));
+    }
+    synchronized boolean needsAttention(long now) {
+        return writeError || invalidNow || (first != null && automaticAge(now) >= Analysis.DELAYED);
+    }
+
     synchronized String status(long now) {
         if (writeError) return "写入失败 · 请检查可用空间";
         if (invalidNow) return "暂时无法读取电池";
         if (first == null) return "正在读取电池";
-        long age = Math.max(0, now - (lastAutoSaved == null ? first.elapsed : lastAutoSaved.elapsed));
+        long age = automaticAge(now);
         if (age > Analysis.MAX_GAP) return "采样中断 · " + time(age) + "未自动保存";
         if (age >= Analysis.DELAYED) return "采样延迟 · " + time(age) + "未自动保存";
         if (lastAutoSaved == null) return "等待首次自动采样";

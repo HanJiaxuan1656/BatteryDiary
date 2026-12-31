@@ -75,13 +75,15 @@ public final class MainActivity extends Activity {
                 return;
             }
             if (pages == null || pages.live == null) return;
+            refreshBadge();
             if (status != null) Ui.update(status, getString(R.string.sampling_status, recordingStatus()));
             pages.live.accept(Battery.read(MainActivity.this, false));
             handler.postDelayed(this, 5000);
         }
     };
     private Ui ui;
-    private TextView status, reportBack;
+    private TextView status, reportBack, recordingBadge;
+    private boolean alertBlocked;
     private ScrollView scroll;
     private LinearLayout header, tabs, body;
     private Journal journal;
@@ -92,6 +94,7 @@ public final class MainActivity extends Activity {
     private UsagePage usage;
     private int page, previous, guideFrom, request, qualityFrom, reviewFrom;
     private java.time.LocalDate qualityDate;
+    private final QualityPage.Position qualityPosition = new QualityPage.Position();
     int metric, window = 1, filter, limit = 30;
     boolean readingsOpen;
     long trendFrom, trendTo, trendSelection = -1;
@@ -104,6 +107,7 @@ public final class MainActivity extends Activity {
             qualityFrom = state.getInt("qualityFrom");
             reviewFrom = state.getInt("reviewFrom");
             if (state.containsKey("qualityDate")) qualityDate = java.time.LocalDate.ofEpochDay(state.getLong("qualityDate"));
+            qualityPosition.restore(state);
             metric = state.getInt("metric"); window = state.getInt("window"); filter = state.getInt("filter");
             limit = state.getInt("diaryLimit", 30);
             readingsOpen = state.getBoolean("readingsOpen");
@@ -171,6 +175,7 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         usage.save(out);
+        qualityPosition.save(out);
         offsets[page] = readingPosition();
         out.putIntArray("offsets", offsets.clone());
         out.putInt("diaryLimit", limit);
@@ -201,7 +206,8 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         // A settings panel can pause us without stopping the activity.
-        if (page == BACKGROUND) reload(false);
+        if (page == BACKGROUND || ((page == 0 || page == SETTINGS)
+                && alertBlocked != (preferences.getBoolean(ALERT_KEY, false) && !canAlert(this)))) reload(false);
     }
     @Override protected void onStop() {
         visible = false;
@@ -293,16 +299,26 @@ public final class MainActivity extends Activity {
         boolean subpage = page == SETTINGS || page >= BACKGROUND;
         if (subpage) header.addView(headerButton(R.drawable.ic_back, "返回", this::onBackPressed));
         boolean brand = page == 0 && !ui.compact;
-        if (brand) {
+        if (brand && !PREVIEW) {
             ImageView mark = ui.icon(R.drawable.ic_charge, LIME, 6);
             mark.setBackground(ui.shape(PINE, 12));
             header.addView(mark, ui.dp(34), ui.dp(34));
         }
         TextView title = ui.text(page == 0 ? getString(R.string.app_name) : TITLES[page],
-                ui.compact ? 21 : 24, ui.ink, true);
+                ui.compact || (page == 0 && PREVIEW) ? 21 : 24, ui.ink, true);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        if (subpage || brand) title.setPadding(ui.dp(10), 0, 0, 0);
+        if (subpage || (brand && !PREVIEW)) title.setPadding(ui.dp(10), 0, 0, 0);
         ui.weight(header, title);
+        recordingBadge = null;
+        if (brand) {
+            recordingBadge = ui.dotLabel("记录中", ui.green, 13);
+            ui.pad(recordingBadge, 10, 7);
+            ui.action(recordingBadge, ui.mint, 18, this::samplingDiagnostics);
+            LinearLayout.LayoutParams slot = new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+            slot.setMarginEnd(ui.dp(8));
+            header.addView(recordingBadge, slot);
+            refreshBadge();
+        }
         reportBack = page == USAGE ? headerAction("", usage::returnToReport) : null;
         syncReportBack();
         if (page == SETTINGS && !PREVIEW) headerAction("手动检查更新", () -> updates.check(true));
@@ -314,9 +330,9 @@ public final class MainActivity extends Activity {
             int index = i == 4 ? USAGE : i, color = page == index ? ui.green : ui.muted;
             LinearLayout item = ui.column();
             item.setGravity(Gravity.CENTER);
-            ImageView icon = ui.icon(ICONS[i], index == page ? ui.onGreen : color, 5);
-            if (index == page) icon.setBackground(ui.shape(ui.green, 17));
-            item.addView(icon, ui.dp(52), ui.dp(33));
+            ImageView icon = ui.icon(ICONS[i], color, 5);
+            if (index == page) icon.setBackground(ui.shape(ui.mint, 17));
+            item.addView(icon, ui.dp(56), ui.dp(33));
             TextView caption = ui.text(TABS[i], 12, color, page == index);
             caption.setPadding(0, ui.dp(3), 0, 0);
             caption.setGravity(Gravity.CENTER);
@@ -326,6 +342,21 @@ public final class MainActivity extends Activity {
             ui.action(item, Color.TRANSPARENT, 16, () -> selectTab(index));
             ui.weight(tabs, item);
         }
+    }
+    private void refreshBadge() {
+        if (recordingBadge == null) return;
+        recordingBadge.setVisibility(running() ? View.VISIBLE : View.GONE);
+        if (!running()) return;
+        boolean issue = samplingIssue();
+        if (recordingBadge.isSelected() != issue) {
+            recordingBadge.setSelected(issue);
+            int color = issue ? ui.danger : ui.green;
+            recordingBadge.setTextColor(color);
+            recordingBadge.getCompoundDrawablesRelative()[0].setTint(color);
+            ui.action(recordingBadge, issue ? ui.surface : ui.mint, 18, this::samplingDiagnostics);
+            recordingBadge.setText(issue ? "采样异常" : "记录中");
+        }
+        recordingBadge.setContentDescription(recordingStatus() + "，查看采样诊断");
     }
     private View headerButton(int icon, String label, Runnable click) {
         ImageView button = ui.icon(icon, ui.ink, 13);
@@ -365,8 +396,10 @@ public final class MainActivity extends Activity {
             UsageReport.Range day = new UsageReport.Range(qualityDate, UsageReport.DAY, System.currentTimeMillis(),
                     java.time.ZoneId.systemDefault());
             pageRead = journal.quality(day, data -> {
-                if (key != request || !preparePage(data != null)) return;
-                status = new QualityPage(this, ui).render(body, data);
+                if (key != request) return;
+                if (restoreY < 0 && body.getChildCount() > 0) restoreY = scroll.getScrollY();
+                if (!preparePage(data != null)) return;
+                status = new QualityPage(this, ui).render(body, data, qualityPosition);
                 liveRefresh.run();
             });
             return;
@@ -520,6 +553,7 @@ public final class MainActivity extends Activity {
     }
 
     void quality(java.time.LocalDate date) {
+        qualityPosition.reset();
         qualityDate = date == null || date.equals(java.time.LocalDate.now()) ? null : date;
         if (page == QUALITY) { changePeriod(0); return; }
         qualityFrom = page;
@@ -535,19 +569,34 @@ public final class MainActivity extends Activity {
     String samplingSnapshot() { return new BackgroundGuide(this, ui).snapshot(); }
     void exportDiagnostics() { files.exportDiagnostics(); }
 
-    void controls(LinearLayout parent, int gap) {
+    // 正常记录时把诊断入口放到曲线下方；权限受限、后台限制或异常状态仍在开关旁显示。
+    View controls(LinearLayout parent, int gap) {
+        refreshBadge();
+        boolean recording = running(), on = preferences.getBoolean(ALERT_KEY, false);
+        alertBlocked = on && !canAlert(this);
+        BackgroundGuide background = recording ? new BackgroundGuide(this, ui) : null;
+        android.content.res.Configuration config = getResources().getConfiguration();
+        // 两侧各留 48dp 开关和图标，还需容纳最长的「100% 提醒」。
+        boolean paired = page == 0 && recording && !ui.compact && !alertBlocked
+                && Math.min(config.screenWidthDp, 580) >= 248 + 136 * config.fontScale
+                && !background.restrictedOrSaving() && !samplingIssue() && !journal.error;
         LinearLayout box = ui.card(parent, gap);
-        ui.pad(box, 16, 3);
-        boolean recording = running();
-        toggle(box, R.drawable.ic_record, "连续记录", recording ? new BackgroundGuide(this, ui).hint() : "记录电池趋势、亮屏时间与用电日记",
+        ui.pad(box, 16, paired ? 7 : 3);
+        LinearLayout group = paired ? ui.row() : box;
+        if (paired) ui.add(box, group, 0);
+        toggle(group, R.drawable.ic_record, "连续记录", recording ? background.hint() : "记录电池趋势、亮屏时间与用电日记",
                 recording, recording ? () -> stopRecording(this) : this::startTracking);
-        ui.divider(box);
-        boolean on = preferences.getBoolean(ALERT_KEY, false);
-        boolean blocked = on && !canAlert(this);
-        String detail = blocked ? "通知已关闭，点此去设置" : on && !running()
-                ? "已保存，开启连续记录后生效" : "连续记录时生效，不会自动断电";
-        toggle(box, R.drawable.ic_bell, "充到 " + alertTarget(this) + "% 提醒", detail,
-                on && !blocked, blocked ? this::notificationSettings : this::changeAlert);
+        if (paired) {
+            View split = new View(this);
+            split.setBackgroundColor(ui.line);
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(Math.max(1, ui.dp(.7f)), ui.dp(28));
+            p.leftMargin = p.rightMargin = ui.dp(13);
+            group.addView(split, p);
+        } else ui.divider(box);
+        String detail = on && !recording ? "已保存，开启连续记录后生效" : "连续记录时生效，不会自动断电";
+        String target = alertTarget(this) + "% 提醒";
+        toggle(group, R.drawable.ic_bell, paired ? target : "充到 " + target, detail, on, this::changeAlert);
+        if (alertBlocked) actionRow(box, "通知已关闭，去设置", ui.heat, this::notificationSettings);
         if (page == SETTINGS) {
             ui.divider(box);
             actionRow(box, "充电提醒阈值", ui.ink, alertTarget(this) + "%", this::chooseTarget);
@@ -571,8 +620,7 @@ public final class MainActivity extends Activity {
             actionRow(box, "后台记录设置", ui.green, this::backgroundSettings);
             ui.divider(box);
             actionRow(box, "后台采样诊断", ui.green, this::samplingDiagnostics);
-        } else if (running()) {
-            ui.divider(box);
+        } else if (recording) {
             LinearLayout hint = ui.compact ? ui.column() : ui.row();
             status = ui.text(getString(R.string.sampling_status, recordingStatus()), 13, ui.ink, true);
             ui.pad(status, 0, 10);
@@ -586,8 +634,11 @@ public final class MainActivity extends Activity {
             guide.setGravity(Gravity.CENTER_VERTICAL);
             ui.action(guide, 0, 10, this::backgroundSettings);
             hint.addView(guide);
+            if (paired) return hint;
+            ui.divider(box);
             ui.add(box, hint, 0);
         }
+        return null;
     }
     private void chooseTarget() {
         NumberPicker picker = new NumberPicker(this);
@@ -611,16 +662,18 @@ public final class MainActivity extends Activity {
     }
     private void toggle(LinearLayout box, int resource, String title, String detail, boolean checked, Runnable click) {
         LinearLayout row = ui.row();
-        ui.pad(row, 0, page == 0 ? 11 : 12);
+        boolean paired = box.getOrientation() == LinearLayout.HORIZONTAL;
         boolean reminder = resource == R.drawable.ic_bell;
-        ImageView icon = ui.icon(resource, reminder ? ui.blue : ui.green, 8);
-        icon.setBackground(ui.shape(reminder ? ui.blueTint : ui.mint, 14));
-        row.addView(icon, ui.dp(38), ui.dp(38));
+        int size = ui.dp(paired ? 19 : 38);
+        ImageView icon = ui.icon(resource, reminder ? ui.blue : ui.green, paired ? 0 : 8);
+        if (!paired) icon.setBackground(ui.shape(reminder ? ui.blueTint : ui.mint, 14));
+        row.addView(icon, size, size);
         LinearLayout copy = ui.column();
-        ui.pad(copy, 10, 0);
-        ui.add(copy, ui.text(title, 15, ui.ink, true), 0);
-        if (page != 0 || !reminder || preferences.getBoolean(ALERT_KEY, false) && (!checked || !running())) {
-            ui.add(copy, ui.text(detail, 12, ui.muted, false), 3);
+        ui.pad(copy, paired ? 5 : 10, 0);
+        ui.add(copy, ui.text(title, paired ? 14 : 15, ui.ink, true), 0);
+        if (!paired) {
+            ui.pad(row, 0, page == 0 ? 11 : 12);
+            if (page != 0 || !reminder || checked && !running()) ui.add(copy, ui.note(detail), 3);
         }
         ui.weight(row, copy);
         Switch control = ui.switchControl(checked);
@@ -631,12 +684,13 @@ public final class MainActivity extends Activity {
             button.setChecked(checked);
             click.run();
         });
+        if (paired) control.setMinimumHeight(ui.dp(48));
         control.setFocusable(false);
         control.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         row.addView(control);
         row.setContentDescription(title + (checked ? "，已开启，" : "，已关闭，") + detail);
         ui.action(row, 0, 12, control::performClick);
-        ui.add(box, row, 0);
+        if (paired) ui.weight(box, row); else ui.add(box, row, 0);
     }
     private void changeUpdates() {
         boolean enable = !UpdateJob.enabled(this);
@@ -647,28 +701,27 @@ public final class MainActivity extends Activity {
         if (needsPermission()) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, UPDATE_REQUEST);
         else updates.start();
     }
-    private void section(String title, int gap) {
-        TextView label = ui.text(title, 15, ui.ink, true);
-        label.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+    private void section(String title, int icon, int gap) {
+        TextView label = ui.heading(title, icon);
         ui.pad(label, 4, 2);
         ui.add(body, label, gap);
     }
     private void settings() {
         settingsRunning = running();
-        section("记录与提醒", 0);
+        section("记录与提醒", R.drawable.ic_bell, 0);
         controls(body, 8);
         ui.add(body, ui.note("可从通知栏停止记录。系统休眠或限制后台活动时可能漏采，重启手机后需重新开启。"), 8);
-        section("系统与权限", 18);
+        section("系统与权限", R.drawable.ic_settings, 18);
         LinearLayout system = ui.card(body, 8);
-        ui.pad(system, 18, 4);
+        ui.pad(system, 16, 4);
         actionRow(system, "管理应用统计权限", ui.ink, usage::permission);
         ui.divider(system);
         actionRow(system, "系统通知设置", ui.ink, this::notificationSettings);
         ui.divider(system);
         actionRow(system, "电池日记自身耗电", ui.ink, usage::validation);
-        section("本机数据", 18);
+        section("本机数据", R.drawable.ic_journal, 18);
         LinearLayout data = ui.card(body, 8);
-        ui.pad(data, 18, 6);
+        ui.pad(data, 16, 4);
         actionRow(data, "记录质量", ui.green, () -> quality(null));
         ui.divider(data);
         actionRow(data, "续航回测", ui.green, this::forecastReview);
@@ -687,7 +740,7 @@ public final class MainActivity extends Activity {
                     navigate(0);
                 }).show());
         ui.add(body, ui.note("日记只在本机保留约 30 天。导出的文件需自行保管和删除。"), 8);
-        section("关于电池日记", 18);
+        section("关于电池日记", R.drawable.ic_charge, 18);
         LinearLayout about = ui.card(body, 8);
         ui.pad(about, 16, 3);
         if (!PREVIEW) {
@@ -698,7 +751,7 @@ public final class MainActivity extends Activity {
         actionRow(about, "读数说明", ui.ink, () -> new AlertDialog.Builder(this).setTitle("读数说明")
                 .setMessage("净功率\n电池端净电流绝对值与电压的乘积，不等于充电器输出。不同机型的电流方向和精度可能不同。≈ 表示单位为推测。电荷用设计容量和多个电量点核对，电流另需两次充电积分支持。单位存疑时保留原值，净功率显示“—”。"
                         + "\n\n续航估算\n按当前场景估算，样本不足时参考近期混合用法。解锁亮屏和混合使用至少 10 分钟、息屏至少 1 小时，均需下降至少 2 个百分点。"
-                        + "只看本段放电最近最多 3 小时，不跨停录、超过 15 分钟的中断或电量回升。点概览的“预估依据”查看详情。")
+                        + "只看本段放电最近最多 3 小时，不跨停录、超过 15 分钟的中断或电量回升。点概览电量卡片上的预估时间查看依据。")
                 .setPositiveButton("关闭", null).show());
         ui.add(body, ui.note("当前版本  " + BuildConfig.VERSION_NAME + (BuildConfig.DEBUG ? "  ·  调试版" : "")), 10);
         ui.add(body, ui.note(PREVIEW ? "离线体验版与正式版分别保存记录，测试时请只开启一个版本的连续记录。"

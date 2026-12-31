@@ -41,6 +41,7 @@ final class BackgroundGuide {
     }
 
     String optimization() { return state(exempt, "已豁免", "未豁免"); }
+    boolean restrictedOrSaving() { return Boolean.TRUE.equals(restricted) || Boolean.TRUE.equals(saver); }
     String hint() {
         if (Boolean.TRUE.equals(restricted)) return "系统已限制后台活动";
         if (Boolean.TRUE.equals(saver)) return "省电模式可能延迟采样";

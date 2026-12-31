@@ -26,6 +26,7 @@ public final class RecorderService extends Service {
     private static final String CHANNEL = "recording", REMINDER = "charge80";
     private static final String STOP = "com.bjut.batterydiary.STOP";
     private static final String RESUMABLE = "resumableRecording";
+    private static final String ALERTED_BOOT = "chargeAlertSentBoot";
     private static final int ONGOING = 1, ALERT = 2;
     // Preserve the original preference and channel IDs across upgrades.
     static final String ALERT_KEY = "alert80", TARGET_KEY = "alertTarget", DESIGN_KEY = "design";
@@ -33,7 +34,7 @@ public final class RecorderService extends Service {
     static final int MIN_TARGET = 50, MAX_TARGET = 100;
     private static RecorderService active;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final Analysis.Alert latch = new Analysis.Alert();
+    private Analysis.Alert latch;
     private NotificationManager notifications;
     private AppOpsManager appOps;
     private final SamplingStats stats = new SamplingStats();
@@ -66,11 +67,14 @@ public final class RecorderService extends Service {
     static boolean needsResume(Context app) {
         return !running() && prefs(app).getBoolean(RESUMABLE, false);
     }
+    static boolean samplingIssue() {
+        return running() && active.stats.needsAttention(SystemClock.elapsedRealtime());
+    }
     static String recordingStatus() {
         return running() ? active.stats.status(SystemClock.elapsedRealtime()) : "已停止记录";
     }
     static void stopRecording(Context app) {
-        prefs(app).edit().remove(RESUMABLE).apply();
+        prefs(app).edit().remove(RESUMABLE).remove(ALERTED_BOOT).apply();
         if (active != null) active.halt(false);
         app.stopService(new Intent(app, RecorderService.class));
     }
@@ -130,7 +134,7 @@ public final class RecorderService extends Service {
         // Only Android's restart of an opted-in service may arrive without a start intent.
         if ((intent == null ? !prefs(this).getBoolean(RESUMABLE, false) : STOP.equals(intent.getAction()))
                 || Journal.get(this).restoring()) {
-            prefs(this).edit().remove(RESUMABLE).apply();
+            prefs(this).edit().remove(RESUMABLE).remove(ALERTED_BOOT).apply();
             if (active == this) halt(false);
             stopSelf();
             return START_NOT_STICKY;
@@ -159,7 +163,7 @@ public final class RecorderService extends Service {
         } catch (RuntimeException e) {
             if (timer != null) timer.quit();
             stopForeground(STOP_FOREGROUND_REMOVE);
-            prefs(this).edit().remove(RESUMABLE).apply();
+            prefs(this).edit().remove(RESUMABLE).remove(ALERTED_BOOT).apply();
             Journal.get(this).event("连续记录启动失败");
             Toast.makeText(this, "系统未允许启动连续记录", Toast.LENGTH_LONG).show();
             stopSelf();
@@ -168,8 +172,15 @@ public final class RecorderService extends Service {
         stats.boot = RecordingQuality.bootCount(this);
         stats.startMarker = intent == null ? RecordingQuality.RESTART
                 : needsResume(this) ? RecordingQuality.RESUME : RecordingQuality.NONE;
+        // 通知被划掉不等于拔线。只沿用同次开机、未主动停止的记录；无法读取开机次数时仅信任系统重建。
+        SharedPreferences settings = prefs(this);
+        boolean alerted = stats.startMarker != RecordingQuality.NONE && (stats.boot >= 0 || intent == null)
+                && settings.getInt(ALERTED_BOOT, Integer.MIN_VALUE) == stats.boot;
+        latch = new Analysis.Alert(alerted);
         active = this;
-        prefs(this).edit().putBoolean(RESUMABLE, true).apply();
+        SharedPreferences.Editor started = settings.edit().putBoolean(RESUMABLE, true);
+        if (!alerted) started.remove(ALERTED_BOOT);
+        started.apply();
         try {
             appOps = getSystemService(AppOpsManager.class);
             if (appOps != null) appOps.startWatchingMode(AppOpsManager.OPSTR_GET_USAGE_STATS, getPackageName(), permissionChanged);
@@ -291,7 +302,10 @@ public final class RecorderService extends Service {
 
     private void unplug() {
         latch.unplug();
-        if (wasPlugged) cancelAlert();
+        if (wasPlugged) {
+            if (prefs(this).contains(ALERTED_BOOT)) prefs(this).edit().remove(ALERTED_BOOT).apply();
+            cancelAlert();
+        }
         wasPlugged = false;
     }
 
@@ -316,6 +330,7 @@ public final class RecorderService extends Service {
                         .setContentText("当前电量 " + s.level + "%，可以按需断开电源。")
                         .setContentIntent(openApp()).setAutoCancel(true).build());
                 latch.update(s, true, target);
+                prefs(this).edit().putInt(ALERTED_BOOT, stats.boot).apply();
             }
             notificationFailed = false;
         } catch (RuntimeException unavailable) {

@@ -1,6 +1,7 @@
 package com.bjut.batterydiary;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteException;
 import android.database.sqlite.SQLiteDatabase;
@@ -9,6 +10,7 @@ import android.database.sqlite.SQLiteStatement;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -34,7 +36,8 @@ final class Journal extends SQLiteOpenHelper {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final UsageCapture capture;
     private final Context applicationContext;
-    private long prunedAt;
+    private long pruneCheckedAt;
+    private Integer bootCount;
     private ForecastReview review; // 仅日记线程持有，缓存汇总，不保留整周原始读数。
     Runnable listener;
     boolean error;
@@ -89,16 +92,43 @@ final class Journal extends SQLiteOpenHelper {
     private SQLiteDatabase open() {
         SQLiteDatabase db = getWritableDatabase();
         long now = System.currentTimeMillis();
-        if (now - prunedAt >= Analysis.HOUR || now < prunedAt) {
-            db.delete("reading", "time < ?", new String[]{Long.toString(now - 30 * Analysis.DAY)});
-            db.delete("foreground", "end_ms < ?", new String[]{Long.toString(now - 30 * Analysis.DAY)});
-            db.delete("legacy_gap", "end_ms < ?", new String[]{Long.toString(now - 7 * Analysis.DAY)});
-            try {
-                db.delete("sampling_event", "time < ?", new String[]{Long.toString(now - 7 * Analysis.DAY)});
-            } catch (SQLiteException e) { Log.w("Journal", "Diagnostic cleanup failed", e); }
-            prunedAt = now;
+        if (now - pruneCheckedAt >= Analysis.HOUR || now < pruneCheckedAt) {
+            if (bootCount == null) bootCount = RecordingQuality.bootCount(applicationContext);
+            pruneIfDue(db, now, SystemClock.elapsedRealtime(), bootCount);
+            pruneCheckedAt = now;
         }
         return db;
+    }
+
+    // 清理会永久删数据。同次开机内，截止点最多随实际经过时间前进，不能跟着错误校时跳过一个月。
+    // 基准跨进程保留；首次建立基准或重启后先观察，回拨时也不使用未来的日期。
+    void pruneIfDue(SQLiteDatabase db, long now, long elapsed, int boot) {
+        SharedPreferences clock = applicationContext.getSharedPreferences("retentionClock", Context.MODE_PRIVATE);
+        long wall = clock.getLong("wall", 0), start = clock.getLong("elapsed", -1);
+        if (wall <= 0 || start < 0 || elapsed < start || clock.getInt("boot", -1) != boot) {
+            // 首次升级或跨开机出现大幅前跳，不能只凭一次读数判断旧日记已过期。
+            long wait = wall <= 0 || now - wall > elapsed + Analysis.DAY ? Analysis.DAY : Analysis.HOUR;
+            clock.edit().putLong("wall", now).putLong("elapsed", elapsed).putInt("boot", boot)
+                    .putLong("readyAt", elapsed + wait).apply();
+            return;
+        }
+        long expected = wall + (elapsed - start);
+        if (elapsed < clock.getLong("readyAt", 0)) {
+            // 如果建立基准时日期就偏晚，校正后不能再把那个未来日期作为删除上限。
+            if (now < expected) clock.edit().putLong("wall", now).putLong("elapsed", elapsed).apply();
+            return;
+        }
+        long safeNow = Math.min(now, expected);
+        // 已建立的基准不随临时回拨后退，否则恢复正确日期后可能多年无法正常清理。
+        clock.edit().putLong("wall", expected).putLong("elapsed", elapsed).apply();
+        String[] month = {Long.toString(safeNow - 30 * Analysis.DAY)};
+        String[] week = {Long.toString(safeNow - 7 * Analysis.DAY)};
+        db.delete("reading", "time < ?", month);
+        db.delete("foreground", "end_ms < ?", month);
+        db.delete("legacy_gap", "end_ms < ?", week);
+        try {
+            db.delete("sampling_event", "time < ?", week);
+        } catch (SQLiteException e) { Log.w("Journal", "Diagnostic cleanup failed", e); }
     }
 
     // This log is local only, excludes package names and is never included in backups.
@@ -304,7 +334,7 @@ final class Journal extends SQLiteOpenHelper {
                     db.setTransactionSuccessful();
                 } finally { db.endTransaction(); }
                 capture.reset();
-                prunedAt = 0;
+                pruneCheckedAt = 0;
             } catch (SQLiteException e) {
                 main.post(() -> {
                     restoring = false;
